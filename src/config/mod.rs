@@ -3,6 +3,8 @@
 //! `init.lua` は起動時と `reload_config` のたびに新しい Lua state で評価して [`Config`] に
 //! 読み込む。評価した Lua state は [`Runtime`] としてビューが持ち、次の読み込み直しまで生かす。
 
+mod chat;
+mod fields;
 mod json;
 mod lua;
 mod process;
@@ -27,7 +29,8 @@ pub(crate) use lua::{error_message, lua_type_name};
 pub use process::dispatch as dispatch_process;
 pub use system::run as run_command;
 pub use view::{
-    ReportedAgent, ViewId, ViewKind, ViewRequest, ViewSpec, dispatch_close as dispatch_view_close,
+    ReportedAgent, ViewId, ViewKind, ViewRequest, ViewSpec, dispatch_chat_event,
+    dispatch_close as dispatch_view_close,
 };
 
 /// 設定ファイルの名前（エラー表示にも使う）。

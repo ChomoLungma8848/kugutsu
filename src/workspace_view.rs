@@ -6,8 +6,8 @@ use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, BoxShadow, Context, ElementId, Entity, FocusHandle,
     Focusable, FontWeight, KeyDownEvent, MouseButton, Render, Rgba, ScrollHandle, SharedString,
-    Stateful, Subscription, Svg, Task, Transformation, Window, div, percentage, point, prelude::*,
-    pulsating_between, px, rgb, rgba, svg,
+    Stateful, Subscription, Svg, Task, Window, div, point, prelude::*, pulsating_between, px, rgb,
+    rgba, svg,
 };
 
 use std::collections::HashMap;
@@ -19,10 +19,11 @@ use std::time::Duration;
 use mlua::Lua;
 
 use crate::agents::{self, AgentState, AgentTracker};
+use crate::chat::ChatEvent;
 use crate::chat_view::ChatView;
 use crate::config::{
     Config, Loaded, ReportedAgent, Runtime, ViewId, ViewKind, ViewRequest, ViewSpec,
-    dispatch_process, dispatch_view_close, fire_timer, run_command,
+    dispatch_chat_event, dispatch_process, dispatch_view_close, fire_timer, run_command,
 };
 use crate::icons::{Icon, state_icon};
 use crate::panes::{Axis, Node, PaneId, Panes};
@@ -33,6 +34,7 @@ use crate::terminal::size::GridSize;
 use crate::terminal::{SpawnOptions, Terminal};
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme::{Theme, UiColors};
+use crate::ui::{spinning, with_alpha};
 
 /// 起動直後の仮サイズ。最初の描画で表示領域に合わせてリサイズされる。
 pub const INITIAL_SIZE: GridSize = GridSize {
@@ -53,8 +55,7 @@ const TAB_BAR_HEIGHT: f32 = 34.0;
 pub(crate) const TEXT_SM: f32 = 11.0;
 const TEXT_MD: f32 = 12.0;
 pub(crate) const TEXT_LG: f32 = 13.0;
-/// working のアイコンが 1 回転する時間と、blocked のアイコンが点滅する周期。
-const SPINNER_PERIOD: Duration = Duration::from_millis(1200);
+/// blocked のアイコンが点滅する周期（working のスピナーは [`spinning`]）。
 const PULSE_PERIOD: Duration = Duration::from_millis(1600);
 /// workspace ライン・タブバーの左右の余白と、項目の間隔・角丸。
 const BAR_PADDING: f32 = 8.0;
@@ -123,6 +124,13 @@ impl Pane {
         }
     }
 
+    fn chat(&self) -> Option<&Entity<ChatView>> {
+        match &self.content {
+            PaneContent::Chat(view) => Some(view),
+            PaneContent::Terminal(_) => None,
+        }
+    }
+
     /// ペインで動いている Agent の名前と状態。プラグインが報告した Agent があればそれを、
     /// 無ければターミナルが検出した Agent を返す。
     fn agent<'a>(&'a self, cx: &App) -> Option<(&'a str, AgentState)> {
@@ -183,7 +191,9 @@ impl Pane {
             PaneContent::Terminal(view) => {
                 view.update(cx, |view, cx| view.apply_config(config, window, cx))
             }
-            PaneContent::Chat(view) => view.update(cx, |view, cx| view.apply_config(config, cx)),
+            PaneContent::Chat(view) => {
+                view.update(cx, |view, cx| view.apply_config(config, window, cx))
+            }
         }
     }
 
@@ -503,6 +513,11 @@ impl WorkspaceView {
                         self.close_pane(workspace_index, tab_index, pane_id, window, cx);
                     }
                 }
+                ViewRequest::Chat { id, change } => {
+                    if let Some(view) = self.view_pane_mut(id).and_then(|pane| pane.chat()) {
+                        view.update(cx, |view, cx| view.apply_change(change, cx));
+                    }
+                }
             }
         }
     }
@@ -544,8 +559,9 @@ impl WorkspaceView {
         let pane = match spec.kind {
             ViewKind::Chat => {
                 let config = &self.config;
-                let view = cx.new(|cx| ChatView::new(config, cx));
-                Ok(Pane::new(PaneContent::Chat(view), None))
+                let view = cx.new(|cx| ChatView::new(config, window, cx));
+                let subscription = cx.subscribe_in(&view, window, Self::on_chat_event);
+                Ok(Pane::new(PaneContent::Chat(view), Some(subscription)))
             }
             ViewKind::Terminal { program, cwd } => {
                 let options = SpawnOptions {
@@ -712,6 +728,29 @@ impl WorkspaceView {
                 eprintln!("failed to start terminal: {err}");
                 None
             }
+        }
+    }
+
+    /// チャットビューでの操作を、そのビューを開いた Lua のコールバックに渡す。reload で
+    /// 切り離したビュー（`owner` が `None`）の操作は捨てる（新しい Lua state の同じ番号の
+    /// ビューに届かないように）。
+    fn on_chat_event(
+        &mut self,
+        view: &Entity<ChatView>,
+        event: &ChatEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = self
+            .workspaces
+            .iter()
+            .flat_map(|workspace| workspace.tabs.iter())
+            .flat_map(|tab| tab.panes.iter())
+            .find(|(_, pane)| pane.chat() == Some(view))
+            .and_then(|(_, pane)| pane.owner);
+        if let Some(id) = owner {
+            let event = event.clone();
+            self.run_lua(|lua| dispatch_chat_event(lua, id, event), window, cx);
         }
     }
 
@@ -886,6 +925,9 @@ impl WorkspaceView {
                     // 古い Lua state で開いたビューは開いたまま切り離す（新しいハンドルは届かず、
                     // `on_close` も呼ばない）。報告した Agent も、もう誰も更新しないので外す
                     pane.owner = None;
+                    if let Some(view) = pane.chat() {
+                        view.update(cx, |view, cx| view.detach(cx));
+                    }
                     pane.reported_agent = None;
                 }
             }
@@ -2126,11 +2168,7 @@ fn icon(icon: Icon, size: f32) -> Svg {
 fn state_icon_element(state: AgentState, color: u32, id: impl Into<ElementId>) -> AnyElement {
     let element = icon(state_icon(state), 14.0).text_color(rgb(color));
     match state {
-        AgentState::Working => element
-            .with_animation(id, Animation::new(SPINNER_PERIOD).repeat(), |svg, delta| {
-                svg.with_transformation(Transformation::rotate(percentage(delta)))
-            })
-            .into_any_element(),
+        AgentState::Working => spinning(element, id).into_any_element(),
         AgentState::Blocked => element
             .with_animation(
                 id,
@@ -2141,14 +2179,6 @@ fn state_icon_element(state: AgentState, color: u32, id: impl Into<ElementId>) -
             )
             .into_any_element(),
         AgentState::Done | AgentState::Idle => element.into_any_element(),
-    }
-}
-
-/// 色 `color` に不透明度 `alpha` を付ける。
-fn with_alpha(color: u32, alpha: f32) -> Rgba {
-    Rgba {
-        a: alpha,
-        ..rgb(color)
     }
 }
 
@@ -2974,34 +3004,9 @@ mod tests {
             .unwrap_or_else(|| panic!("{selector} is rendered"))
     }
 
-    /// 今の状態を描くと `selector` の要素が出るか。
-    ///
-    /// gpui 0.2.2 は 2 枚のフレームを交互に描き直すが、`debug_bounds` は消さない。そのため一度
-    /// 描いた要素は、消えた後も `cx.debug_bounds` に残ることがある（描き直しの回数で変わる）。
-    /// 消えたことは、描いたことのない新しいウィンドウに同じルートのビューを描いて確かめる。
+    /// 今の状態を描くと `selector` の要素が出るか（[`crate::test_support::is_rendered`]）。
     fn is_rendered(cx: &mut VisualTestContext, selector: &'static str) -> bool {
-        let root = cx
-            .update(|window, _| window.root::<WorkspaceView>())
-            .flatten()
-            .expect("the window shows a WorkspaceView");
-        let probe = cx.cx.update(|cx| {
-            let bounds = gpui::Bounds::maximized(None, cx);
-            cx.open_window(
-                gpui::WindowOptions {
-                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |_, _| root,
-            )
-            .unwrap()
-        });
-        let mut probe_cx = VisualTestContext::from_window(probe.into(), &cx.cx);
-        probe_cx.run_until_parked();
-        let rendered = probe_cx.debug_bounds(selector).is_some();
-        probe_cx.update(|window, _| window.remove_window());
-        cx.update(|window, _| window.activate_window());
-        cx.run_until_parked();
-        rendered
+        crate::test_support::is_rendered::<WorkspaceView>(cx, selector)
     }
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {
@@ -5125,6 +5130,119 @@ mod tests {
             cx.simulate_keystrokes("ctrl-b k");
             cx.cx.run_until_parked();
             assert!(cx.cx.windows().is_empty());
+        }
+
+        /// Lua のグローバル変数の文字列。
+        fn lua_text(
+            workspace: &Entity<WorkspaceView>,
+            cx: &mut VisualTestContext,
+            name: &str,
+        ) -> String {
+            workspace.read_with(cx, |workspace, _| {
+                let mut value = String::new();
+                let runtime = workspace.lua.as_ref().expect("runtime");
+                runtime
+                    .call(|lua| {
+                        value = lua.globals().get(name)?;
+                        Ok(())
+                    })
+                    .unwrap();
+                value
+            })
+        }
+
+        #[gpui::test]
+        fn chat_views_show_content_and_report_actions(cx: &mut TestAppContext) {
+            let (workspace, cx) = open_workspace_with_init_lua(
+                cx,
+                r#"log = ""
+                v = kugutsu.view.open({
+                  kind = "chat",
+                  on_submit = function(text)
+                    log = log .. "submit:" .. text .. ";"
+                    v:append({ type = "user", text = text })
+                  end,
+                  on_interrupt = function() log = log .. "interrupt;" end,
+                })
+                v:append({ type = "assistant", text = "hello" })"#,
+            );
+            assert!(is_rendered(cx, "chat-item-0-assistant"));
+            cx.simulate_keystrokes("h i enter");
+            cx.run_until_parked();
+            assert_eq!(lua_text(&workspace, cx, "log"), "submit:hi;");
+            // コールバックの中で足した項目も出る
+            assert!(is_rendered(cx, "chat-item-1-user"));
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert_eq!(lua_text(&workspace, cx, "log"), "submit:hi;interrupt;");
+        }
+
+        #[gpui::test]
+        fn asks_are_answered_from_the_keyboard(cx: &mut TestAppContext) {
+            let (workspace, cx) = open_workspace_with_init_lua(
+                cx,
+                r#"log = ""
+                v = kugutsu.view.open({ kind = "chat" })
+                v:ask({ title = "Run?", options = { { label = "Allow" }, { label = "Deny" } } },
+                  function(option) log = log .. option .. ";" end)"#,
+            );
+            assert!(is_rendered(cx, "chat-ask-0"));
+            // prefix は答えを待つ間も効く
+            cx.simulate_keystrokes("ctrl-b c");
+            assert_eq!(active_tab_count(&workspace, cx), 3);
+            cx.simulate_keystrokes("ctrl-b 2 2");
+            cx.run_until_parked();
+            assert_eq!(lua_text(&workspace, cx, "log"), "2;");
+            assert!(!is_rendered(cx, "chat-ask-0"));
+        }
+
+        #[gpui::test]
+        fn chat_callback_errors_are_shown(cx: &mut TestAppContext) {
+            let (_workspace, cx) = open_workspace_with_init_lua(
+                cx,
+                r#"kugutsu.view.open({ kind = "chat", on_submit = function() error("boom") end })"#,
+            );
+            assert!(!is_rendered(cx, "config-error"));
+            cx.simulate_keystrokes("x enter");
+            cx.run_until_parked();
+            assert!(is_rendered(cx, "config-error"));
+        }
+
+        #[gpui::test]
+        fn reload_detaches_chat_views(cx: &mut TestAppContext) {
+            // 起動時も reload 後も、init.lua が最初に開くビューと ask の id は 0
+            let (workspace, cx, _source) = open_reloadable_workspace(
+                cx,
+                r#"log = ""
+                v = kugutsu.view.open({ kind = "chat", title = "boot",
+                  on_submit = function(text) log = log .. "submit:" .. text .. ";" end,
+                  on_link = function(item, label) log = log .. "link:" .. label .. ";" end })
+                v:set_header({ title = "boot", links = { "Open" } })
+                v:ask({ title = "Run?", options = { { label = "Allow" } } },
+                  function(option) log = log .. "ask:" .. option .. ";" end)
+                v:set_working({ label = "Bash" })"#,
+            );
+            cx.simulate_keystrokes("ctrl-b r");
+            cx.run_until_parked();
+            assert_eq!(
+                tab_labels(&workspace, cx),
+                ["1: shell", "2: boot", "3: boot"]
+            );
+            // 切り離したビューは ask と working を消し、入力を受け付けない
+            cx.simulate_keystrokes("ctrl-b 2");
+            cx.run_until_parked();
+            assert!(!is_rendered(cx, "chat-ask-0"));
+            assert!(!is_rendered(cx, "chat-working"));
+            assert!(is_rendered(cx, "chat-composer-detached"));
+            cx.simulate_keystrokes("1 x enter");
+            cx.run_until_parked();
+            // リンクのクリックは切り離した後も emit されるが、Lua には渡さない
+            click(cx, "chat-header-link-1:Open");
+            // 新しい Lua state の同じ id のビューには届かない
+            assert_eq!(lua_text(&workspace, cx, "log"), "");
+            cx.simulate_keystrokes("ctrl-b 3 1");
+            cx.run_until_parked();
+            assert_eq!(lua_text(&workspace, cx, "log"), "ask:1;");
         }
 
         /// `view:set_agent` で報告する Agent。

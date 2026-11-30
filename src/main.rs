@@ -1,4 +1,5 @@
 mod agents;
+mod chat;
 mod chat_view;
 mod cli;
 mod config;
@@ -11,7 +12,10 @@ mod sidebar_view;
 mod tabs;
 mod terminal;
 mod terminal_view;
+#[cfg(test)]
+mod test_support;
 mod theme;
+mod ui;
 mod workspace_view;
 
 use std::rc::Rc;
