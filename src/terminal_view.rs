@@ -1,11 +1,10 @@
 //! gpui でターミナルを描画・操作するビュー。
 
-use alacritty_terminal::event::Event;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use std::cell::Cell;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
@@ -23,7 +22,7 @@ use crate::terminal::content::{Cursor, Snapshot, Style};
 use crate::terminal::scroll::{self, Wheel, WheelAccumulator, WheelMode};
 use crate::terminal::scroll_mode::{Anchor, ScrollModeAction, scroll_mode_action};
 use crate::terminal::size::GridSize;
-use crate::terminal::{Scroll, Terminal, TerminalEvent, keys};
+use crate::terminal::{PtyEvent, Scroll, Terminal, TerminalEvent, keys};
 use crate::theme::TerminalColors;
 use crate::utf16;
 
@@ -37,6 +36,8 @@ const FALLBACK_FONT_FAMILY: &str = "monospace";
 pub enum TerminalViewEvent {
     /// [`TerminalView::title`] が変わった。
     TitleChanged,
+    /// [`TerminalView::reported_directory`] が変わった。
+    DirectoryChanged,
     /// プロセスが終了した。
     Exited,
 }
@@ -48,6 +49,8 @@ pub struct TerminalView {
     /// テーマのターミナル配色。
     colors: TerminalColors,
     title: Option<String>,
+    /// シェルが OSC 7 で最後に知らせた作業ディレクトリ。
+    reported_directory: Option<PathBuf>,
     /// IME で変換中の文字列（preedit）。PTY には確定するまで送らない。
     marked_text: Option<String>,
     /// フォアグラウンドで動いている Agent（[`TerminalView::refresh_agent`] で更新する）。
@@ -112,7 +115,7 @@ impl CellMetrics {
 impl TerminalView {
     pub fn new(
         terminal: Terminal,
-        events: UnboundedReceiver<Event>,
+        events: UnboundedReceiver<PtyEvent>,
         config: &Config,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -131,6 +134,7 @@ impl TerminalView {
             metrics: CellMetrics::measure(window, config),
             colors: config.theme.terminal.clone(),
             title: None,
+            reported_directory: None,
             marked_text: None,
             agent: None,
             wheel: WheelAccumulator::default(),
@@ -170,6 +174,12 @@ impl TerminalView {
         self.terminal.screen_lines().concat()
     }
 
+    /// シェルが OSC 7 で最後に知らせた作業ディレクトリ。まだ知らせていなければ `None`。
+    /// [`TerminalView::cwd_reader`]（フォアグラウンドのプロセスから読む）とは別のもの。
+    pub fn reported_directory(&self) -> Option<&Path> {
+        self.reported_directory.as_deref()
+    }
+
     /// フォアグラウンドのプロセスの作業ディレクトリを、呼ぶたびに読み直す関数
     /// （[`Terminal::cwd_reader`]）。
     pub fn cwd_reader(&self) -> impl Fn() -> Option<PathBuf> + use<> {
@@ -199,7 +209,7 @@ impl TerminalView {
     }
 
     fn handle_events(
-        mut events: UnboundedReceiver<Event>,
+        mut events: UnboundedReceiver<PtyEvent>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Task<()> {
@@ -219,6 +229,7 @@ impl TerminalView {
                     }
                     TerminalEvent::Title(title) => view.set_title(Some(title), cx),
                     TerminalEvent::ResetTitle => view.set_title(None, cx),
+                    TerminalEvent::Directory(path) => view.set_reported_directory(path, cx),
                     TerminalEvent::Exit => cx.emit(TerminalViewEvent::Exited),
                 });
                 if exited || updated.is_err() {
@@ -232,6 +243,13 @@ impl TerminalView {
         if self.title != title {
             self.title = title;
             cx.emit(TerminalViewEvent::TitleChanged);
+        }
+    }
+
+    fn set_reported_directory(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.reported_directory.as_ref() != Some(&path) {
+            self.reported_directory = Some(path);
+            cx.emit(TerminalViewEvent::DirectoryChanged);
         }
     }
 
@@ -1084,7 +1102,7 @@ mod tests {
         }
 
         /// `condition` が成り立つまで待つ（PTY の出力と Wakeup の到着は実時間で起きるため）。
-        fn wait_until(
+        pub(super) fn wait_until(
             view: &Entity<TerminalView>,
             cx: &mut VisualTestContext,
             what: &str,
@@ -1489,6 +1507,56 @@ mod tests {
             cx.simulate_input("ab");
             cx.simulate_keystrokes("enter");
             wait_for_screen(&view, cx, "got:ab|");
+        }
+    }
+
+    mod directory {
+        use super::scroll_mode::wait_until;
+        use super::*;
+        use crate::terminal::{SpawnOptions, Terminal};
+        use crate::workspace_view::INITIAL_SIZE;
+        use gpui::TestAppContext;
+        use std::cell::RefCell;
+
+        #[gpui::test]
+        fn records_reported_directories_and_emits_only_on_change(cx: &mut TestAppContext) {
+            // 購読してから入力で始め、同じディレクトリを 2 回続けて報告してから、別のディレクトリを
+            // 報告する
+            let script = "read _; \
+                printf '\\033]7;file://h/tmp/a\\007\\033]7;file://h/tmp/a\\007'; \
+                printf '\\033]7;file://h/tmp/b\\007'; sleep 30";
+            let options = SpawnOptions {
+                program: Some(("sh".into(), vec!["-c".into(), script.into()])),
+                cwd: None,
+            };
+            let (terminal, events) = Terminal::spawn(options, INITIAL_SIZE).unwrap();
+            let (view, cx) = cx.add_window_view(|window, cx| {
+                TerminalView::new(terminal, events, &Config::default(), window, cx)
+            });
+            // DirectoryChanged を受けた時点のディレクトリを記録する
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let _subscription = cx.update({
+                let seen = seen.clone();
+                |_, cx| {
+                    cx.subscribe(&view, move |view, event, cx| {
+                        if *event == TerminalViewEvent::DirectoryChanged {
+                            let dir = view.read(cx).reported_directory().map(Path::to_path_buf);
+                            seen.borrow_mut().push(dir);
+                        }
+                    })
+                }
+            });
+            assert!(view.read_with(cx, |view, _| view.reported_directory().is_none()));
+            view.read_with(cx, |view, _| view.terminal.write(b"\r".as_slice()));
+
+            let b = Path::new("/tmp/b");
+            wait_until(&view, cx, "/tmp/b", |view| {
+                view.reported_directory() == Some(b)
+            });
+            assert_eq!(
+                *seen.borrow(),
+                vec![Some(PathBuf::from("/tmp/a")), Some(PathBuf::from("/tmp/b"))]
+            );
         }
     }
 }

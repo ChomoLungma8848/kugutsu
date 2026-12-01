@@ -1,7 +1,6 @@
 //! ウィンドウのルートビュー。複数のタブを持ち、各タブはターミナルを分割したペインを並べる。
 //! タブバーとアクティブなタブのペインを描画する。
 
-use alacritty_terminal::event::Event;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, BoxShadow, Context, ElementId, Entity, FocusHandle,
@@ -31,7 +30,7 @@ use crate::sidebar_view::render_section;
 use crate::tabs::Tabs;
 use crate::tabs::prefix::{Action, Command, KeyOutcome, PrefixKeymap};
 use crate::terminal::size::GridSize;
-use crate::terminal::{SpawnOptions, Terminal};
+use crate::terminal::{PtyEvent, SpawnOptions, Terminal};
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme::{Theme, UiColors};
 use crate::ui::{spinning, with_alpha};
@@ -226,20 +225,28 @@ impl Tab {
 /// タブのグループ。workspace ラインで切り替える。
 struct Workspace {
     tabs: Tabs<Tab>,
-    /// 作ったときの作業ディレクトリのベース名。後でシェルが `cd` しても変わらない。
-    name: Option<String>,
+    /// kugutsu の作業ディレクトリのベース名（作ったときのもの）。アクティブなペインがまだ
+    /// ディレクトリを報告していないときや、チャットビューのときに使う。
+    launch_name: Option<String>,
 }
 
 impl Workspace {
-    /// 新しいペインは kugutsu を起動したディレクトリで始まるので、その名前を付ける
-    /// （どの workspace も同じ名前になる）。
+    /// 新しいペインは kugutsu を起動したディレクトリで始まるので、報告が来るまではその名前を使う。
     fn new(first: Pane) -> Self {
         Self {
             tabs: Tabs::new(Tab {
                 panes: Panes::new(first),
             }),
-            name: workspace_name(std::env::current_dir().ok().as_deref()),
+            launch_name: workspace_name(std::env::current_dir().ok().as_deref()),
         }
+    }
+
+    /// workspace ライン・サイドバー・ステータスラインに出す名前。アクティブなタブのアクティブな
+    /// ペインのシェルが OSC 7 で報告したディレクトリから決める（[`display_name`]）。
+    fn name(&self, cx: &App) -> Option<String> {
+        let terminal = self.tabs.active().and_then(Tab::active_terminal);
+        let reported = terminal.and_then(|view| view.read(cx).reported_directory());
+        display_name(reported, self.launch_name.as_deref())
     }
 }
 
@@ -288,7 +295,7 @@ impl WorkspaceView {
     /// `config` は起動時に読み込んだ設定で、`reload_config` では `load_config` で読み込み直す。
     pub fn new(
         terminal: Terminal,
-        events: UnboundedReceiver<Event>,
+        events: UnboundedReceiver<PtyEvent>,
         spawn_options: SpawnOptions,
         config: Loaded,
         load_config: ConfigLoader,
@@ -710,7 +717,7 @@ impl WorkspaceView {
 
     fn create_pane(
         terminal: Terminal,
-        events: UnboundedReceiver<Event>,
+        events: UnboundedReceiver<PtyEvent>,
         config: &Config,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -784,6 +791,8 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         match event {
+            // workspace の名前（workspace ライン・サイドバー・ステータスライン）が変わりうる
+            TerminalViewEvent::DirectoryChanged => cx.notify(),
             TerminalViewEvent::TitleChanged => {
                 self.sync_window_title(window, cx);
                 cx.notify();
@@ -1146,7 +1155,7 @@ impl WorkspaceView {
                         &format!("workspace-{index}"),
                         index == active_index,
                         Icon::Workspace,
-                        self.workspace_label_at(index),
+                        self.workspace_label_at(index, cx),
                         &dots,
                         &self.config,
                     )
@@ -1396,7 +1405,7 @@ impl WorkspaceView {
                     .text_size(px(TEXT_LG))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(heading_color)
-                    .child(self.workspace_label_at(index)),
+                    .child(self.workspace_label_at(index, cx)),
             )
             .children(note.map(|(text, selector)| {
                 div()
@@ -1511,20 +1520,16 @@ impl WorkspaceView {
     }
 
     /// `index` 番目の workspace の、workspace ライン・サイドバー・ステータスラインに出す名前。
-    fn workspace_label_at(&self, index: usize) -> String {
-        let name = self
-            .workspaces
-            .iter()
-            .nth(index)
-            .and_then(|w| w.name.as_deref());
-        workspace_label(index, name)
+    fn workspace_label_at(&self, index: usize, cx: &App) -> String {
+        let name = self.workspaces.iter().nth(index).and_then(|w| w.name(cx));
+        workspace_label(index, name.as_deref())
     }
 
     /// 全 workspace の名前（並び順）。
     #[cfg(test)]
-    fn workspace_labels(&self) -> Vec<String> {
+    fn workspace_labels(&self, cx: &App) -> Vec<String> {
         (0..self.workspaces.iter().count())
-            .map(|index| self.workspace_label_at(index))
+            .map(|index| self.workspace_label_at(index, cx))
             .collect()
     }
 
@@ -1536,7 +1541,7 @@ impl WorkspaceView {
         let active = tab.panes.active_id();
         let pane_number = tab.panes.iter().position(|(id, _)| id == active)? + 1;
         Some(status_location(
-            &self.workspace_label_at(self.workspaces.active_index()),
+            &self.workspace_label_at(self.workspaces.active_index(), cx),
             &tab_label,
             pane_number,
             tab.panes.iter().count(),
@@ -2275,6 +2280,20 @@ fn workspace_label(index: usize, name: Option<&str>) -> String {
 /// ディレクトリが分からないときやベース名が無いとき（`/` など）は `None`。
 fn workspace_name(dir: Option<&Path>) -> Option<String> {
     Some(dir?.file_name()?.to_string_lossy().into_owned())
+}
+
+/// [`Workspace::name`] の決め方。アクティブなペインが報告したディレクトリ `reported` があれば
+/// そのベース名（ベース名の無い `/` などはパスそのもの。報告済みなら起動時の名前には戻さない）、
+/// 無ければ [`Workspace::launch_name`] の `launch`。
+fn display_name(reported: Option<&Path>, launch: Option<&str>) -> Option<String> {
+    match reported {
+        Some(dir) => Some(
+            dir.file_name()
+                .map_or_else(|| dir.to_string_lossy(), |name| name.to_string_lossy())
+                .into_owned(),
+        ),
+        None => launch.map(String::from),
+    }
 }
 
 /// Agent がタブの中のどこで動いているか。
@@ -3158,9 +3177,175 @@ mod tests {
         let (workspace, cx) = open_workspace(cx);
         cx.simulate_keystrokes("ctrl-b shift-c");
         assert_eq!(
-            workspace.read_with(cx, |w, _| w.workspace_labels()),
+            workspace.read_with(cx, |w, cx| w.workspace_labels(cx)),
             vec![launch_dir_label(0), launch_dir_label(1)]
         );
+    }
+
+    #[test]
+    fn display_name_prefers_the_reported_directory() {
+        assert_eq!(
+            display_name(Some(Path::new("/home/me/alpha")), Some("kugutsu")),
+            Some("alpha".to_string())
+        );
+        assert_eq!(
+            display_name(Some(Path::new("/home/me/alpha")), None),
+            Some("alpha".to_string())
+        );
+    }
+
+    #[test]
+    fn display_name_shows_the_root_instead_of_falling_back() {
+        assert_eq!(
+            display_name(Some(Path::new("/")), Some("kugutsu")),
+            Some("/".to_string())
+        );
+    }
+
+    #[test]
+    fn display_name_falls_back_to_the_launch_name() {
+        assert_eq!(
+            display_name(None, Some("kugutsu")),
+            Some("kugutsu".to_string())
+        );
+        assert_eq!(display_name(None, None), None);
+    }
+
+    #[test]
+    fn display_name_replaces_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/a\xff"));
+        assert_eq!(display_name(Some(dir), None), Some("a\u{FFFD}".to_string()));
+    }
+
+    /// `script` を `sh -c` で動かす。
+    fn sh(script: impl Into<String>) -> SpawnOptions {
+        SpawnOptions {
+            program: Some(("sh".into(), vec!["-c".into(), script.into()])),
+            cwd: None,
+        }
+    }
+
+    /// `dir` を OSC 7 で報告する `printf`。
+    fn report(dir: &str) -> String {
+        format!("printf '\\033]7;file://host{dir}\\007'")
+    }
+
+    /// `dir` を報告してから動き続ける（ペインが閉じない）プログラム。
+    fn reporting(dir: &str) -> SpawnOptions {
+        sh(format!("{}; sleep 30", report(dir)))
+    }
+
+    /// 最初のペインで `first` を、以降のペインで `later` を動かすワークスペースを開く。
+    fn open_workspace_reporting(
+        cx: &mut TestAppContext,
+        first: SpawnOptions,
+        later: SpawnOptions,
+    ) -> (Entity<WorkspaceView>, &mut VisualTestContext) {
+        open_workspace_with_panes(
+            cx,
+            first,
+            later,
+            Loaded::default(),
+            Rc::new(Loaded::default),
+        )
+    }
+
+    /// workspace のラベルが `expected` になるまで待つ（シェルは実時間で報告するため）。
+    ///
+    /// gpui のテストからは描いた文字を読めないので、workspace ライン・サイドバー・ステータス
+    /// ラインがどれも使う `workspace_label_at` の結果で確かめる。描き直すことは
+    /// `workspace_name_follows_a_new_directory` が notify で確かめる。
+    fn wait_for_labels(
+        workspace: &Entity<WorkspaceView>,
+        cx: &mut VisualTestContext,
+        expected: &[&str],
+    ) {
+        wait_for(cx, |cx| {
+            let labels = workspace.read_with(cx, |w, cx| w.workspace_labels(cx));
+            if labels == expected {
+                Ok(())
+            } else {
+                Err(format!("with labels {labels:?}, expected {expected:?}"))
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn workspace_is_named_after_the_reported_directory(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_workspace_with(cx, reporting("/tmp/alpha"));
+        wait_for_labels(&workspace, cx, &["1: alpha"]);
+        // ステータスラインの場所も同じ名前になる
+        let location = workspace.read_with(cx, |w, cx| w.status_location(cx));
+        assert!(
+            location
+                .as_deref()
+                .is_some_and(|l| l.starts_with("1: alpha ›")),
+            "{location:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn workspace_name_follows_a_new_directory(cx: &mut TestAppContext) {
+        let script = format!(
+            "{}; read _; {}; sleep 30",
+            report("/tmp/alpha"),
+            report("/tmp/beta")
+        );
+        let (workspace, cx) = open_workspace_with(cx, sh(script));
+        wait_for_labels(&workspace, cx, &["1: alpha"]);
+        cx.run_until_parked();
+        let (notifications, _subscription) = count_notifications(&workspace, cx);
+        cx.simulate_keystrokes("enter");
+        wait_for_labels(&workspace, cx, &["1: beta"]);
+        // ラベルが変わったことを描き直して見せる
+        assert!(notifications.get() > 0);
+    }
+
+    #[gpui::test]
+    fn workspace_name_follows_the_active_pane(cx: &mut TestAppContext) {
+        let (workspace, cx) =
+            open_workspace_reporting(cx, reporting("/tmp/alpha"), reporting("/tmp/beta"));
+        wait_for_labels(&workspace, cx, &["1: alpha"]);
+        cx.simulate_keystrokes("ctrl-b v");
+        wait_for_labels(&workspace, cx, &["1: beta"]);
+        cx.simulate_keystrokes("ctrl-b h");
+        wait_for_labels(&workspace, cx, &["1: alpha"]);
+    }
+
+    #[gpui::test]
+    fn workspace_name_falls_back_when_the_active_pane_has_not_reported(cx: &mut TestAppContext) {
+        let (workspace, cx) =
+            open_workspace_reporting(cx, reporting("/tmp/alpha"), sleep_options());
+        wait_for_labels(&workspace, cx, &["1: alpha"]);
+        cx.simulate_keystrokes("ctrl-b v");
+        wait_for_labels(&workspace, cx, &[&launch_dir_label(0)]);
+        cx.simulate_keystrokes("ctrl-b h");
+        wait_for_labels(&workspace, cx, &["1: alpha"]);
+    }
+
+    #[gpui::test]
+    fn workspace_name_follows_the_active_tab(cx: &mut TestAppContext) {
+        let (workspace, cx) =
+            open_workspace_reporting(cx, reporting("/tmp/alpha"), reporting("/tmp/beta"));
+        wait_for_labels(&workspace, cx, &["1: alpha"]);
+        cx.simulate_keystrokes("ctrl-b c");
+        wait_for_labels(&workspace, cx, &["1: beta"]);
+        cx.simulate_keystrokes("ctrl-b p");
+        wait_for_labels(&workspace, cx, &["1: alpha"]);
+    }
+
+    #[gpui::test]
+    fn each_workspace_follows_its_own_active_pane(cx: &mut TestAppContext) {
+        let (workspace, cx) =
+            open_workspace_reporting(cx, reporting("/tmp/alpha"), reporting("/tmp/beta"));
+        wait_for_labels(&workspace, cx, &["1: alpha"]);
+        cx.simulate_keystrokes("ctrl-b shift-c");
+        wait_for_labels(&workspace, cx, &["1: alpha", "2: beta"]);
+        cx.simulate_keystrokes("ctrl-b shift-p");
+        // workspace 1 に戻っても、どちらも自分のペインの名前のまま
+        assert_eq!(active_position(&workspace, cx).0, 0);
+        wait_for_labels(&workspace, cx, &["1: alpha", "2: beta"]);
     }
 
     #[test]
@@ -4025,14 +4210,24 @@ mod tests {
         cx: &mut VisualTestContext,
         mut done: impl FnMut(&mut VisualTestContext) -> bool,
     ) {
+        wait_for(cx, |cx| done(cx).then_some(()).ok_or_else(String::new));
+    }
+
+    /// [`wait_until`] と同じく待つ。`check` は済んでいなければ今の様子を返し、時間切れのときに
+    /// それを表示する。
+    fn wait_for(
+        cx: &mut VisualTestContext,
+        mut check: impl FnMut(&mut VisualTestContext) -> Result<(), String>,
+    ) {
         cx.executor().allow_parking();
         let start = std::time::Instant::now();
         loop {
             cx.run_until_parked();
-            if done(cx) {
-                return;
-            }
-            assert!(start.elapsed() < Duration::from_secs(10), "timed out");
+            let Err(state) = check(cx) else { return };
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "timed out {state}"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -4695,6 +4890,21 @@ mod tests {
             assert!(is_focused(&chat, cx));
             cx.run_until_parked();
             assert!(bounds(cx, "pane-0").contains(&bounds(cx, "chat-view").center()));
+        }
+
+        #[gpui::test]
+        fn workspace_name_falls_back_for_a_chat_view(cx: &mut TestAppContext) {
+            let config = crate::config::evaluate(
+                &open_on_o(r#"{ kind = "chat" }"#),
+                crate::config::FILE_NAME,
+            );
+            let (workspace, cx) = open_workspace_with_config(cx, reporting("/tmp/alpha"), config);
+            wait_for_labels(&workspace, cx, &["1: alpha"]);
+            cx.simulate_keystrokes("ctrl-b o");
+            assert!(chat_at(&workspace, cx, 1).is_some());
+            wait_for_labels(&workspace, cx, &[&launch_dir_label(0)]);
+            cx.simulate_keystrokes("ctrl-b p");
+            wait_for_labels(&workspace, cx, &["1: alpha"]);
         }
 
         #[gpui::test]
