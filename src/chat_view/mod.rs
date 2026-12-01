@@ -6,12 +6,13 @@
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, ListAlignment, ListState, Render, SharedString, Window, div, list, prelude::*,
-    px, relative, rgb, svg,
+    KeyDownEvent, ListAlignment, ListState, Render, SharedString, Subscription, Window, div, list,
+    prelude::*, px, relative, rgb, svg,
 };
 
 use crate::chat::transcript::{ListSplice, Transcript};
 use crate::chat::{Ask, AskId, ChatChange, ChatEvent, Header, ItemId};
+use crate::composer_view::{ComposerEvent, ComposerView};
 use crate::config::Config;
 use crate::font::resolve_family;
 use crate::icons::Icon;
@@ -32,8 +33,48 @@ const SMALL: f32 = 0.85;
 /// 許可のリクエストのカードに敷く色の濃さ。
 const ASK_TINT: f32 = 0.08;
 
+/// 入力欄の使い方。チャットビューの状態から決まり、[`ChatView::sync_composer`] が入力欄を
+/// これに合わせる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposerMode {
+    /// 本文を書く。`draft` は空。
+    Normal,
+    /// 許可のリクエストに答えるのを待つ。入力欄は空で使えず、本文は `draft` に退避する。
+    Waiting,
+    /// リクエストの option に付けるメッセージを書く。本文は `draft` に退避したまま。
+    Message,
+    /// reload で切り離された。入力欄も `draft` も空で、使えない。
+    Detached,
+}
+
+impl ComposerMode {
+    /// 入力欄に書けるか。
+    fn enabled(self) -> bool {
+        matches!(self, Self::Normal | Self::Message)
+    }
+
+    /// 入力欄の案内（空のときと使えないときに出す）。
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Normal => "Message",
+            Self::Waiting => "Answer the request above to type",
+            Self::Message => "Write a message for this answer",
+            Self::Detached => "Detached after reload",
+        }
+    }
+
+    /// 入力欄の枠に付ける目印。
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Normal => "chat-composer-enabled",
+            Self::Waiting => "chat-composer-disabled",
+            Self::Message => "chat-composer-message",
+            Self::Detached => "chat-composer-detached",
+        }
+    }
+}
+
 pub struct ChatView {
-    focus_handle: FocusHandle,
     /// テーマの UI の配色（背景はペイン領域がターミナルと同じ色で塗る）。
     colors: UiColors,
     /// code に使う等幅のフォントと、本文の文字の大きさ（ターミナルと同じ）。
@@ -43,14 +84,17 @@ pub struct ChatView {
     list: ListState,
     /// 作業中の表示。スピナーが毎フレーム描き直すので、ChatView 全体を描き直さないよう分ける。
     working: Option<Entity<WorkingIndicator>>,
-    /// 入力欄の文字。
-    composer: String,
+    /// 入力欄（複数行の編集と IME）。フォーカスはここに置く。
+    composer: Entity<ComposerView>,
+    /// 入力欄を今どう使っているか（`sync_composer` が最後に合わせたもの）。
+    composer_mode: ComposerMode,
     /// 許可のリクエストで、メッセージを書いている option（1 始まり）。
     message_option: Option<usize>,
-    /// メッセージを書き始める前の入力欄の文字（書き終えたら戻す）。
+    /// リクエストに答える間、退避しておく本文（答え終えたら入力欄に戻す）。
     draft: String,
     /// reload で Lua から切り離された。
     detached: bool,
+    _composer_events: Subscription,
     /// 受け取ったキー（テスト用）。prefix を 2 回押したときに prefix がビューへ届くことなど、
     /// 入力欄の文字では見えないキーを確かめる。
     #[cfg(test)]
@@ -61,21 +105,28 @@ impl EventEmitter<ChatEvent> for ChatView {}
 
 impl ChatView {
     pub fn new(config: &Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self {
-            focus_handle: cx.focus_handle(),
+        let composer = cx.new(|cx| ComposerView::new(config, window, cx));
+        let composer_events = cx.subscribe(&composer, |this, _, event, cx| match event {
+            ComposerEvent::Submit => this.submit(cx),
+        });
+        let mut this = Self {
             colors: config.theme.ui.clone(),
             mono: mono_family(config, window),
             font_size: config.font_size,
             transcript: Transcript::default(),
             list: ListState::new(0, ListAlignment::Bottom, px(0.0)),
             working: None,
-            composer: String::new(),
+            composer,
+            composer_mode: ComposerMode::Normal,
             message_option: None,
             draft: String::new(),
             detached: false,
+            _composer_events: composer_events,
             #[cfg(test)]
             received_keys: Vec::new(),
-        }
+        };
+        this.sync_composer(cx);
+        this
     }
 
     /// 読み込み直した設定の配色と文字に切り替える。
@@ -92,6 +143,8 @@ impl ChatView {
             let colors = self.colors.clone();
             working.update(cx, |working, cx| working.set_colors(colors, cx));
         }
+        self.composer
+            .update(cx, |composer, cx| composer.apply_config(config, cx));
         cx.notify();
     }
 
@@ -104,22 +157,73 @@ impl ChatView {
         }
         // 表示中のリクエストが取り消されたら、書きかけのメッセージを捨てる
         if self.transcript.front_ask().map(|(id, _)| id) != shown_ask {
-            self.leave_message();
+            self.message_option = None;
         }
         self.sync_working(cx);
+        // リクエストが出た・消えた・取り消されたことを入力欄に反映する
+        self.sync_composer(cx);
         cx.notify();
     }
 
     /// Lua から切り離された（reload）。答えても届かないリクエストと作業中の表示を消し、
-    /// 入力欄を使えなくする。
+    /// 入力欄を空にして使えなくする。
     pub fn detach(&mut self, cx: &mut Context<Self>) {
         self.transcript.detach();
         self.detached = true;
         self.message_option = None;
-        self.composer.clear();
-        self.draft.clear();
         self.working = None;
+        self.sync_composer(cx);
         cx.notify();
+    }
+
+    /// 今の状態（切り離し・リクエスト・メッセージ）から決まる入力欄の使い方。
+    fn current_composer_mode(&self) -> ComposerMode {
+        if self.detached {
+            ComposerMode::Detached
+        } else if self.message_option.is_some() {
+            ComposerMode::Message
+        } else if self.transcript.front_ask().is_some() {
+            ComposerMode::Waiting
+        } else {
+            ComposerMode::Normal
+        }
+    }
+
+    /// 入力欄を今の状態に合わせる: 本文の退避と復元、書き込めるか、プレースホルダ。
+    /// 状態を変える入口の最後で呼ぶ。同じ状態なら入力欄の中身は変えない（ストリーミング中の更新で
+    /// 書きかけや変換中の文字を消さない）。
+    fn sync_composer(&mut self, cx: &mut Context<Self>) {
+        use ComposerMode::*;
+        let mode = self.current_composer_mode();
+        let from = std::mem::replace(&mut self.composer_mode, mode);
+        let draft = &mut self.draft;
+        self.composer.update(cx, |composer, cx| {
+            match (from, mode) {
+                (Normal, Normal)
+                | (Waiting, Waiting)
+                | (Message, Message)
+                | (Detached, Detached) => {}
+                // 切り離したら本文もメッセージも捨てる
+                (_, Detached) => {
+                    composer.take(cx);
+                    draft.clear();
+                }
+                // 答えるのを待つ間は本文を退避する
+                (Normal, Waiting | Message) => *draft = composer.take(cx),
+                // 退避したまま、空の入力欄にメッセージを書く
+                (Waiting, Message) => {}
+                // 書きかけのメッセージは捨てる（option 選びに戻る・取り消された）
+                (Message, Waiting) => {
+                    composer.take(cx);
+                }
+                // 答え終えたら本文を戻す
+                (Waiting | Message, Normal) => composer.set_text(std::mem::take(draft), cx),
+                // 切り離した後は戻らない
+                (Detached, _) => {}
+            }
+            composer.set_enabled(mode.enabled(), cx);
+            composer.set_placeholder(mode.placeholder().into(), cx);
+        });
     }
 
     #[cfg(test)]
@@ -132,9 +236,16 @@ impl ChatView {
         &self.received_keys
     }
 
+    /// 入力欄の中身。
     #[cfg(test)]
-    pub fn composer(&self) -> &str {
-        &self.composer
+    pub fn composer(&self, cx: &App) -> String {
+        self.composer.read(cx).text().to_string()
+    }
+
+    /// リクエストに答える間、退避している本文。
+    #[cfg(test)]
+    pub fn draft(&self) -> &str {
+        &self.draft
     }
 
     /// transcript の list の `splice` の範囲を作り直す。
@@ -186,10 +297,9 @@ impl ChatView {
             return;
         };
         if picked.message {
-            // 既にメッセージを書いているなら option を切り替えるだけ（下書きを書きかけで上書きしない）
-            if self.message_option.replace(option).is_none() {
-                self.draft = std::mem::take(&mut self.composer);
-            }
+            // 既にメッセージを書いているなら option を切り替えるだけ（書きかけはそのまま）
+            self.message_option = Some(option);
+            self.sync_composer(cx);
             cx.notify();
         } else {
             self.answer(option, None, cx);
@@ -204,48 +314,53 @@ impl ChatView {
                 message,
             });
         }
-        self.leave_message();
+        self.leave_message(cx);
         cx.notify();
     }
 
-    /// メッセージを書くのをやめ、書きかけを捨てて下書きに戻す。
-    fn leave_message(&mut self) {
-        if self.message_option.take().is_some() {
-            self.composer = std::mem::take(&mut self.draft);
-        }
+    /// メッセージを書くのをやめ、書きかけを捨てる（本文は `sync_composer` が戻す）。
+    fn leave_message(&mut self, cx: &mut Context<Self>) {
+        self.message_option = None;
+        self.sync_composer(cx);
     }
 
     /// 入力欄で Enter。
     fn submit(&mut self, cx: &mut Context<Self>) {
-        if let Some(option) = self.message_option {
-            let message = std::mem::take(&mut self.composer);
-            let message = (!message.trim().is_empty()).then_some(message);
-            self.answer(option, message, cx);
-        } else if !self.composer.trim().is_empty() {
-            cx.emit(ChatEvent::Submit(std::mem::take(&mut self.composer)));
-            cx.notify();
+        if !self.composer_enabled() {
+            return;
+        }
+        let blank = self.composer.read(cx).text().trim().is_empty();
+        if self.message_option.is_none() && blank {
+            return;
+        }
+        let text = self.composer.update(cx, |composer, cx| composer.take(cx));
+        match self.message_option {
+            Some(option) => self.answer(option, (!blank).then_some(text), cx),
+            None => {
+                cx.emit(ChatEvent::Submit(text));
+                cx.notify();
+            }
         }
     }
 
     /// 入力欄に書けるか（リクエストに答える前と、切り離された後は書けない）。
     fn composer_enabled(&self) -> bool {
-        !self.detached && (self.message_option.is_some() || self.transcript.front_ask().is_none())
+        self.composer_mode.enabled()
     }
 
-    /// prefix とその割り当て以外のキー（ワークスペースが先に処理する）を受け取る。
-    /// ターミナルなどほかのビューへは渡さない。
+    /// 入力欄が扱わなかったキー（bubble）を受け取る。prefix とその割り当てはワークスペースが
+    /// 先に処理し、編集のキーと文字は入力欄が受け取る（変換中のキーも、合成した文字を除いて入力欄が
+    /// 止める）。
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(test)]
-        self.received_keys.push(event.keystroke.unparse());
-        cx.stop_propagation();
         if self.detached {
+            cx.stop_propagation();
             return;
         }
         let keystroke = &event.keystroke;
-        let modifiers = &keystroke.modifiers;
         if keystroke.key == "escape" {
+            cx.stop_propagation();
             if self.message_option.is_some() {
-                self.leave_message();
+                self.leave_message(cx);
                 cx.notify();
             } else {
                 cx.emit(ChatEvent::Interrupt);
@@ -253,33 +368,17 @@ impl ChatView {
             return;
         }
         if !self.composer_enabled() {
+            // 入力欄は使えないとき何もせず伝播させるので、ここで止めて文字にしない
+            cx.stop_propagation();
             // リクエストの option を数字キーで選ぶ
-            if !modifiers.modified()
+            if !keystroke.modifiers.modified()
                 && let Ok(option) = keystroke.key.parse::<usize>()
                 && option >= 1
             {
                 self.pick(option, cx);
             }
-            return;
         }
-        // enter の key_char は "\n" なので、文字より先に見る
-        match keystroke.key.as_str() {
-            "enter" if modifiers.shift => self.composer.push('\n'),
-            "enter" => {
-                self.submit(cx);
-                return;
-            }
-            "backspace" => {
-                self.composer.pop();
-            }
-            _ => match &keystroke.key_char {
-                Some(text) if !modifiers.control && !modifiers.platform => {
-                    self.composer.push_str(text)
-                }
-                _ => return,
-            },
-        }
-        cx.notify();
+        // 使えるときは止めない（止めると文字が入力欄の入力ハンドラに届かない）
     }
 
     fn render_header(&self, header: &Header, cx: &mut Context<Self>) -> AnyElement {
@@ -490,29 +589,11 @@ impl ChatView {
         .into_any_element()
     }
 
-    fn render_composer(&self) -> impl IntoElement {
+    /// 入力欄の枠と案内の行。`text` は入力欄（案内のプレースホルダは入力欄が出す）。
+    fn render_composer(&self, text: impl IntoElement) -> impl IntoElement {
         let ui = &self.colors;
         let small = px(self.font_size * SMALL);
-        let (state, placeholder) = if self.detached {
-            ("chat-composer-detached", "Detached after reload")
-        } else if !self.composer_enabled() {
-            ("chat-composer-disabled", "Answer the request above to type")
-        } else if self.message_option.is_some() {
-            ("chat-composer-message", "Write a message for this answer")
-        } else {
-            ("chat-composer-enabled", "Message")
-        };
-        // 答えを待つ間は、残っている下書きの代わりに案内を出す
-        let text = if self.composer.is_empty() || !self.composer_enabled() {
-            div()
-                .text_color(rgb(ui.inactive_foreground))
-                .child(placeholder)
-        } else {
-            tagged(
-                div().child(self.composer.clone()),
-                format!("chat-composer-text:{}", self.composer),
-            )
-        };
+        let state = self.composer_mode.marker();
         div()
             .flex_none()
             .px(px(TRANSCRIPT_PADDING))
@@ -552,8 +633,10 @@ fn mono_family(config: &Config, window: &Window) -> SharedString {
 }
 
 impl Focusable for ChatView {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    /// タブを選ぶと入力欄にフォーカスが入る（IME の入力ハンドラも入力欄のもの）。
+    /// ビューのほかの場所をクリックしても、ペインのクリックで入力欄にフォーカスが戻る。
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.composer.focus_handle(cx)
     }
 }
 
@@ -572,13 +655,29 @@ impl Render for ChatView {
             cx.processor(|this, index, window, cx| this.render_entry(index, window, cx)),
         )
         .size_full();
-        // 背景はペイン領域が塗る
-        div()
+        let text = div().child(self.composer.clone());
+        // テストで中身を確かめるための目印（全文のコピーを毎フレーム作らないようテストだけ）
+        #[cfg(test)]
+        let text = {
+            let content = self.composer.read(cx).text();
+            if content.is_empty() {
+                text
+            } else {
+                tagged(text, format!("chat-composer-text:{content}"))
+            }
+        };
+        let composer = self.render_composer(text);
+        // 背景はペイン領域が塗る。キーは入力欄（フォーカスの持ち主）から bubble で届く
+        let root = div()
             .id("chat-view")
             .debug_selector(|| "chat-view".into())
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::on_key_down))
-            .size_full()
+            .on_key_down(cx.listener(Self::on_key_down));
+        // 入力欄が止めるキーも含めて、届いたキーを記録する（テスト用）
+        #[cfg(test)]
+        let root = root.capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
+            this.received_keys.push(event.keystroke.unparse())
+        }));
+        root.size_full()
             .flex()
             .flex_col()
             .text_size(px(self.font_size))
@@ -594,7 +693,7 @@ impl Render for ChatView {
             )
             .children(self.working.clone())
             .children(ask)
-            .child(self.render_composer())
+            .child(composer)
     }
 }
 
@@ -615,6 +714,7 @@ mod tests {
         ToolStatus, UserMessage, Working,
     };
     use crate::test_support::{is_rendered, selector};
+    use gpui::EntityInputHandler;
 
     type Events = Rc<RefCell<Vec<ChatEvent>>>;
 
@@ -779,6 +879,10 @@ mod tests {
         };
         view.update_in(cx, |view, window, cx| view.apply_config(&light, window, cx));
         view.read_with(cx, |view, _| assert_eq!(view.colors(), &light.theme.ui));
+        // 入力欄にも渡す
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.composer.read(cx).colors(), &light.theme.ui)
+        });
     }
 
     #[gpui::test]
@@ -1022,13 +1126,13 @@ mod tests {
     fn the_composer_submits_text(cx: &mut TestAppContext) {
         let (view, events, cx) = open_chat(cx);
         type_text(cx, "h i backspace i shift-enter x");
-        view.read_with(cx, |view, _| assert_eq!(view.composer(), "hi\nx"));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "hi\nx"));
         // ctrl や cmd 付きのキーは文字にしない
         type_text(cx, "ctrl-a->a cmd-a->a");
-        view.read_with(cx, |view, _| assert_eq!(view.composer(), "hi\nx"));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "hi\nx"));
         type_text(cx, "enter");
         assert_eq!(*events.borrow(), [ChatEvent::Submit("hi\nx".into())]);
-        view.read_with(cx, |view, _| assert_eq!(view.composer(), ""));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
         // 空や空白だけなら送らない
         type_text(cx, "enter space enter");
         assert_eq!(events.borrow().len(), 1);
@@ -1064,17 +1168,20 @@ mod tests {
         view.update_in(cx, |view, window, cx| view.apply_config(&light, window, cx));
         assert!(rendered(cx, format!("chat-ask-0-tint:#{blocked:06x}")));
         // 入力欄は使えない。範囲外・0・修飾キー付きの数字は無視する
+        assert_composer_matches(&view, cx);
         type_text(cx, "a 3 0 alt-1");
-        view.read_with(cx, |view, _| assert_eq!(view.composer(), ""));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
         assert!(events.borrow().is_empty());
         type_text(cx, "2");
         assert_eq!(*events.borrow(), [answer(0, 2, None)]);
+        assert_composer_matches(&view, cx);
         // 次の ask が出る
         assert!(!rendered(cx, "chat-ask-0".into()));
         assert!(rendered(cx, "chat-ask-1".into()));
         click(cx, "chat-ask-1-option-1".into());
         assert_eq!(events.borrow()[1], answer(1, 1, None));
         assert!(!rendered(cx, "chat-composer-disabled".into()));
+        assert_composer_matches(&view, cx);
     }
 
     #[gpui::test]
@@ -1106,13 +1213,14 @@ mod tests {
         type_text(cx, "2");
         assert!(events.borrow().is_empty());
         assert!(rendered(cx, "chat-ask-0-message:2".into()));
+        assert_composer_matches(&view, cx);
         // 数字は文字になる
         type_text(cx, "1 x");
-        view.read_with(cx, |view, _| assert_eq!(view.composer(), "1x"));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "1x"));
         // Esc で option 選びに戻る
         type_text(cx, "escape");
         assert!(!rendered(cx, "chat-ask-0-message:2".into()));
-        view.read_with(cx, |view, _| assert_eq!(view.composer(), ""));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
         assert!(events.borrow().is_empty());
         type_text(cx, "2 n o enter");
         assert_eq!(*events.borrow(), [answer(0, 2, Some("no"))]);
@@ -1120,6 +1228,11 @@ mod tests {
         apply(&view, cx, ask_change(1, &[("Deny", true)]));
         type_text(cx, "1 enter");
         assert_eq!(events.borrow()[1], answer(1, 1, None));
+        // 空白だけでも nil
+        apply(&view, cx, ask_change(2, &[("Deny", true)]));
+        type_text(cx, "1 space shift-enter enter");
+        assert_eq!(events.borrow()[2], answer(2, 1, None));
+        assert_composer_matches(&view, cx);
     }
 
     #[gpui::test]
@@ -1133,7 +1246,8 @@ mod tests {
         assert!(rendered(cx, "chat-ask-1".into()));
         assert!(rendered(cx, "chat-composer-disabled".into()));
         assert!(!rendered(cx, "chat-ask-1-message:1".into()));
-        view.read_with(cx, |view, _| assert_eq!(view.composer(), ""));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
+        assert_composer_matches(&view, cx);
         type_text(cx, "1");
         assert_eq!(*events.borrow(), [answer(1, 1, None)]);
         // メッセージ入力の途中で最後の ask を取り消すと、入力欄が使えるようになる
@@ -1142,12 +1256,15 @@ mod tests {
         apply(&view, cx, ChatChange::CancelAsk(2));
         assert!(rendered(cx, "chat-composer-enabled".into()));
         type_text(cx, "o k");
-        view.read_with(cx, |view, _| assert_eq!(view.composer(), "ok"));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "ok"));
         // clear は ask を消さない
         apply(&view, cx, ask_change(3, &[("Allow", false)]));
         apply(&view, cx, ChatChange::Clear);
         assert!(rendered(cx, "chat-ask-3".into()));
         assert_eq!(events.borrow().len(), 1);
+        // 待っている間の更新でも、退避した本文はそのまま
+        view.read_with(cx, |view, _| assert_eq!(view.draft(), "ok"));
+        assert_composer_matches(&view, cx);
     }
 
     #[gpui::test]
@@ -1157,15 +1274,18 @@ mod tests {
         apply(&view, cx, ask_change(0, &[("Deny", true)]));
         // メッセージを書いてやめても、下書きは戻る
         type_text(cx, "1 x escape");
-        view.read_with(cx, |view, _| assert_eq!(view.composer(), "dr"));
+        // 答えるのを待つ間、入力欄は空で、下書きは退避してある
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
+        view.read_with(cx, |view, _| assert_eq!(view.draft(), "dr"));
+        assert_composer_matches(&view, cx);
         type_text(cx, "1 y enter");
         assert_eq!(*events.borrow(), [answer(0, 1, Some("y"))]);
-        view.read_with(cx, |view, _| assert_eq!(view.composer(), "dr"));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "dr"));
         // 取り消されても戻る
         apply(&view, cx, ask_change(1, &[("Deny", true)]));
         type_text(cx, "1 z");
         apply(&view, cx, ChatChange::CancelAsk(1));
-        view.read_with(cx, |view, _| assert_eq!(view.composer(), "dr"));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "dr"));
         // メッセージを書いている途中に別の option を押しても、下書きは書きかけで上書きされない
         apply(&view, cx, ask_change(2, &[("Deny", true), ("Ask", true)]));
         // 答えを待つ間は、下書きの代わりに案内を出す
@@ -1177,7 +1297,7 @@ mod tests {
         type_text(cx, "y enter");
         // 書きかけのメッセージは option を切り替えても残る
         assert_eq!(events.borrow().last(), Some(&answer(2, 2, Some("xy"))));
-        view.read_with(cx, |view, _| assert_eq!(view.composer(), "dr"));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "dr"));
         assert!(rendered(cx, "chat-composer-text:dr".into()));
     }
 
@@ -1286,8 +1406,213 @@ mod tests {
         assert!(rendered(cx, "chat-item-0-assistant".into()));
         assert!(rendered(cx, "chat-composer-detached".into()));
         type_text(cx, "a enter escape");
-        view.read_with(cx, |view, _| assert_eq!(view.composer(), ""));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
         assert!(events.borrow().is_empty());
+        assert_composer_matches(&view, cx);
+        assert_eq!(placeholder(&view, cx), Some("Detached after reload".into()));
+    }
+
+    /// 入力欄が出している案内（出していなければ `None`）。
+    fn placeholder(view: &Entity<ChatView>, cx: &mut VisualTestContext) -> Option<String> {
+        let composer = composer_entity(view, cx);
+        composer.read_with(cx, |composer, _| {
+            composer
+                .shows_placeholder()
+                .then(|| composer.placeholder().to_string())
+        })
+    }
+
+    #[gpui::test]
+    fn updates_while_typing_keep_the_text_and_the_preedit(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        type_text(cx, "d r");
+        set_preedit(&view, cx, "に");
+        // 状態の変わらない更新（ストリーミングなど）では、書きかけも変換中の文字も消さない
+        append(&view, cx, 0, assistant("streaming"));
+        apply(&view, cx, working("Bash", None));
+        apply(&view, cx, ChatChange::Clear);
+        assert!(composing(&view, cx));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "drに"));
+        assert_composer_matches(&view, cx);
+    }
+
+    #[gpui::test]
+    fn updates_while_writing_a_message_keep_it(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        type_text(cx, "d r");
+        apply(&view, cx, ask_change(0, &[("Deny", true)]));
+        assert_eq!(
+            placeholder(&view, cx),
+            Some("Answer the request above to type".into())
+        );
+        type_text(cx, "1");
+        assert_eq!(
+            placeholder(&view, cx),
+            Some("Write a message for this answer".into())
+        );
+        type_text(cx, "x");
+        // 後ろに次のリクエストが積まれても、作業中の表示が変わっても、書きかけのまま
+        apply(&view, cx, ask_change(1, &[("Allow", false)]));
+        apply(&view, cx, working("Bash", None));
+        apply(&view, cx, ChatChange::Clear);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.composer(cx), "x");
+            assert_eq!(view.draft(), "dr");
+        });
+        assert_composer_matches(&view, cx);
+    }
+
+    /// 入力欄（ComposerView）の Entity。
+    fn composer_entity(
+        view: &Entity<ChatView>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<ComposerView> {
+        view.read_with(cx, |view, _| view.composer.clone())
+    }
+
+    /// 入力欄に IME の変換中の文字を入れる。
+    fn set_preedit(view: &Entity<ChatView>, cx: &mut VisualTestContext, text: &str) {
+        let composer = composer_entity(view, cx);
+        composer.update_in(cx, |composer, window, cx| {
+            composer.replace_and_mark_text_in_range(None, text, None, window, cx)
+        });
+        cx.run_until_parked();
+    }
+
+    fn composing(view: &Entity<ChatView>, cx: &mut VisualTestContext) -> bool {
+        let composer = composer_entity(view, cx);
+        composer.read_with(cx, |composer, _| composer.is_composing())
+    }
+
+    /// 入力欄（書き込めるか・案内）が、チャットビューの今の状態から決まるものと合っているか
+    /// （状態を変えた後に `sync_composer` を呼び忘れていないか）。
+    fn assert_composer_matches(view: &Entity<ChatView>, cx: &mut VisualTestContext) {
+        view.read_with(cx, |view, cx| {
+            let mode = view.current_composer_mode();
+            assert_eq!(view.composer_mode, mode);
+            let composer = view.composer.read(cx);
+            assert_eq!(composer.enabled(), mode.enabled());
+            assert_eq!(composer.placeholder(), mode.placeholder());
+        });
+    }
+
+    #[gpui::test]
+    fn the_composer_takes_multi_line_editing(cx: &mut TestAppContext) {
+        let (view, events, cx) = open_chat(cx);
+        assert_composer_matches(&view, cx);
+        type_text(cx, "a b shift-enter c d up x");
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "abx\ncd"));
+        type_text(cx, "secondary-a backspace o k enter");
+        assert_eq!(*events.borrow(), [ChatEvent::Submit("ok".into())]);
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
+    }
+
+    #[gpui::test]
+    fn escape_while_composing_does_not_interrupt(cx: &mut TestAppContext) {
+        let (view, events, cx) = open_chat(cx);
+        set_preedit(&view, cx, "に");
+        type_text(cx, "escape enter");
+        assert!(events.borrow().is_empty());
+        assert!(composing(&view, cx));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "に"));
+    }
+
+    #[gpui::test]
+    fn an_ask_arriving_while_composing_discards_the_preedit(cx: &mut TestAppContext) {
+        let (view, events, cx) = open_chat(cx);
+        type_text(cx, "d r");
+        set_preedit(&view, cx, "に");
+        assert!(composing(&view, cx));
+        apply(&view, cx, ask_change(0, &[("Allow", false)]));
+        assert!(!composing(&view, cx));
+        assert_composer_matches(&view, cx);
+        // 待つ間は入力欄が空で、数字キーで答えられる
+        let composer = composer_entity(&view, cx);
+        assert_eq!(
+            composer.read_with(cx, |composer, _| composer.text().to_string()),
+            ""
+        );
+        // 退避した本文に変換中の文字は混ざらない
+        view.read_with(cx, |view, _| assert_eq!(view.draft(), "dr"));
+        type_text(cx, "1");
+        assert_eq!(*events.borrow(), [answer(0, 1, None)]);
+        // 下書きは変換中の文字を含まずに戻る
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "dr"));
+        assert_composer_matches(&view, cx);
+        type_text(cx, "escape");
+        assert_eq!(events.borrow()[1], ChatEvent::Interrupt);
+    }
+
+    #[gpui::test]
+    fn a_cancelled_ask_while_composing_a_message_restores_the_draft(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        type_text(cx, "d r");
+        apply(&view, cx, ask_change(0, &[("Deny", true)]));
+        type_text(cx, "1 x");
+        set_preedit(&view, cx, "に");
+        assert!(composing(&view, cx));
+        apply(&view, cx, ChatChange::CancelAsk(0));
+        assert!(!composing(&view, cx));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "dr"));
+        assert_composer_matches(&view, cx);
+    }
+
+    #[gpui::test]
+    fn detaching_while_composing_disables_the_composer(cx: &mut TestAppContext) {
+        let (view, events, cx) = open_chat(cx);
+        type_text(cx, "d r");
+        set_preedit(&view, cx, "に");
+        assert!(composing(&view, cx));
+        view.update(cx, |view, cx| view.detach(cx));
+        cx.run_until_parked();
+        assert!(!composing(&view, cx));
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
+        assert_composer_matches(&view, cx);
+        type_text(cx, "a enter");
+        assert!(events.borrow().is_empty());
+        view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
+    }
+
+    #[gpui::test]
+    fn a_long_draft_is_hidden_while_asking_and_comes_back_scrolled(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        let one_line = cx.debug_bounds("composer-text").unwrap().size.height;
+        for _ in 0..12 {
+            type_text(cx, "a b shift-enter");
+        }
+        // 13 行（末尾の空行を含む）のうち 8 行分で止まる
+        let full = cx.debug_bounds("composer-text").unwrap().size.height;
+        assert_eq!(full, one_line * 8.0);
+        // 待つ間は入力欄が空になり、1 行の高さに戻る
+        apply(&view, cx, ask_change(0, &[("Allow", false)]));
+        assert_eq!(
+            cx.debug_bounds("composer-text").unwrap().size.height,
+            one_line
+        );
+        // 答えると下書きが戻り、末尾のカーソルが見える位置までスクロールする
+        type_text(cx, "1");
+        assert_eq!(cx.debug_bounds("composer-text").unwrap().size.height, full);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.composer(cx), "ab\n".repeat(12));
+            // 一番下（隠れている 5 行分）までスクロールしている
+            assert_eq!(view.composer.read(cx).scroll_top(), one_line * 5.0);
+        });
+    }
+
+    #[gpui::test]
+    fn a_larger_font_size_makes_the_composer_taller(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        let before = cx.debug_bounds("composer-text").unwrap().size.height;
+        let larger = Config {
+            font_size: Config::default().font_size * 2.0,
+            ..Config::default()
+        };
+        view.update_in(cx, |view, window, cx| {
+            view.apply_config(&larger, window, cx)
+        });
+        cx.run_until_parked();
+        let after = cx.debug_bounds("composer-text").unwrap().size.height;
+        assert!(after > before * 1.9, "{before:?} -> {after:?}");
     }
 
     #[gpui::test]

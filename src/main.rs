@@ -2,6 +2,8 @@ mod agents;
 mod chat;
 mod chat_view;
 mod cli;
+mod composer;
+mod composer_view;
 mod config;
 mod font;
 mod icons;
@@ -16,6 +18,7 @@ mod terminal_view;
 mod test_support;
 mod theme;
 mod ui;
+mod utf16;
 mod workspace_view;
 
 use std::rc::Rc;
