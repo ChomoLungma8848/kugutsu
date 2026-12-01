@@ -5,6 +5,7 @@ use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use std::cell::Cell;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
@@ -167,6 +168,12 @@ impl TerminalView {
     #[cfg(test)]
     pub fn screen_text(&self) -> String {
         self.terminal.screen_lines().concat()
+    }
+
+    /// フォアグラウンドのプロセスの作業ディレクトリを、呼ぶたびに読み直す関数
+    /// （[`Terminal::cwd_reader`]）。
+    pub fn cwd_reader(&self) -> impl Fn() -> Option<PathBuf> + use<> {
+        self.terminal.cwd_reader()
     }
 
     /// フォアグラウンドで動いている Agent とその状態。
