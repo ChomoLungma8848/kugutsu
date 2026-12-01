@@ -6,8 +6,8 @@
 
 use gpui::{
     AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, ListAlignment, ListState, MouseButton, Pixels, Render, SharedString,
-    Subscription, Window, div, list, prelude::*, px, relative, rgb, svg,
+    KeyDownEvent, ListAlignment, ListState, MouseButton, Pixels, Render, ScrollHandle,
+    SharedString, Subscription, Window, deferred, div, list, prelude::*, px, relative, rgb, svg,
 };
 
 use crate::chat::transcript::{ListSplice, Transcript};
@@ -20,6 +20,7 @@ use crate::font::resolve_family;
 use crate::icons::Icon;
 use crate::theme::UiColors;
 use crate::ui::{tagged, with_alpha};
+use controls::OpenMenu;
 use working::WorkingIndicator;
 
 mod controls;
@@ -99,8 +100,10 @@ pub struct ChatView {
     attachments: Vec<Attachment>,
     /// コントロールの行のドロップダウン（`view:set_dropdowns`）。
     dropdowns: Vec<Dropdown>,
-    /// 選択肢のメニューを開いているドロップダウンの id。開けるのは 1 つだけ。
-    open_dropdown: Option<String>,
+    /// 開いている選択肢のメニュー。開けるのは 1 つだけ。
+    menu: Option<OpenMenu>,
+    /// 開いているメニューのスクロール（開くたびに選んでいる行が見える位置に合わせる）。
+    menu_scroll: ScrollHandle,
     /// reload で Lua から切り離された。
     detached: bool,
     _composer_events: Subscription,
@@ -127,6 +130,8 @@ impl ChatView {
                 },
                 cx,
             ),
+            // Wayland の IME は KeyDown を送らずに文字だけを送ることがあるので、文字でも閉じる
+            ComposerEvent::TextInput => this.close_dropdown(cx),
         });
         let composer_focus = composer.focus_handle(cx);
         let composer_blur = cx.on_blur(&composer_focus, window, |this, _, cx| {
@@ -145,7 +150,8 @@ impl ChatView {
             draft: String::new(),
             attachments: Vec::new(),
             dropdowns: Vec::new(),
-            open_dropdown: None,
+            menu: None,
+            menu_scroll: ScrollHandle::new(),
             detached: false,
             _composer_events: composer_events,
             _composer_blur: composer_blur,
@@ -691,10 +697,10 @@ impl ChatView {
         let ui = &self.colors;
         let state = self.composer_mode.marker();
         // メニューが開いている間は補完のポップアップを描かない（入力欄の補完は閉じずに隠すだけ。
-        // キーを押すとメニューが先に閉じるので、見えていない補完にキーが効くことはない）
-        let completions = completions.filter(|_| self.open_dropdown.is_none());
-        let (hint, hint_name) = if self.open_dropdown.is_some() {
-            ("Esc to close", "dropdown")
+        // 補完のキーのうち ↑↓・Enter・Tab・Esc はメニューが受け取るので、見えていない補完には効かない）
+        let completions = completions.filter(|_| self.menu.is_none());
+        let (hint, hint_name) = if self.menu.is_some() {
+            ("↑↓ to choose · Enter to select · Esc to close", "dropdown")
         } else {
             match &completions {
                 Some((Trigger::Command, _)) => (
@@ -711,7 +717,8 @@ impl ChatView {
                 ),
             }
         };
-        let popup = completions.map(|(_, rows)| self.render_completions(rows, cx));
+        // 短いペインでも切れないよう、ペインのクリップの外で最後に描く
+        let popup = completions.map(|(_, rows)| deferred(self.render_completions(rows, cx)));
         let chips = (self.composer_mode == ComposerMode::Normal && !self.attachments.is_empty())
             .then(|| self.render_chips(cx));
         div()
@@ -928,7 +935,7 @@ impl Render for ChatView {
         let root = root.capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
             this.received_keys.push(event.keystroke.unparse())
         }));
-        root.capture_key_down(cx.listener(Self::close_dropdown_on_key))
+        root.capture_key_down(cx.listener(Self::on_capture_key))
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .flex()
@@ -980,15 +987,21 @@ mod tests {
     /// チャットビューを開き、emit したイベントを集める。
     fn open_chat(cx: &mut TestAppContext) -> (Entity<ChatView>, Events, &mut VisualTestContext) {
         let (view, cx) = open(cx, Config::default());
+        let events = collect_events(&view, cx);
+        (view, events, cx)
+    }
+
+    /// チャットビューが emit したイベントを集める。
+    fn collect_events(view: &Entity<ChatView>, cx: &mut VisualTestContext) -> Events {
         let events = Events::default();
         let sink = Rc::clone(&events);
         cx.update(|_, cx| {
-            cx.subscribe(&view, move |_, event: &ChatEvent, _| {
+            cx.subscribe(view, move |_, event: &ChatEvent, _| {
                 sink.borrow_mut().push(event.clone())
             })
             .detach()
         });
-        (view, events, cx)
+        events
     }
 
     fn apply(view: &Entity<ChatView>, cx: &mut VisualTestContext, change: ChatChange) {
@@ -2432,6 +2445,8 @@ mod tests {
                     })
                     .collect(),
                 selected,
+                key: None,
+                cycle_key: None,
             }
         }
 
@@ -2627,7 +2642,7 @@ mod tests {
         #[gpui::test]
         fn long_menus_scroll(cx: &mut TestAppContext) {
             let (view, _, cx) = open_chat(cx);
-            let labels: Vec<String> = (0..20).map(|i| format!("o{i}")).collect();
+            let labels = numbered("o", 20);
             let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
             set_dropdowns(&view, cx, vec![dropdown("model", &labels[..2], 0)]);
             click(cx, button(1, "o0"));
@@ -2778,6 +2793,12 @@ mod tests {
             assert!(!rendered(cx, menu("mode")));
             assert!(rendered(cx, "chat-completion-row:0:compact".into()));
             assert_eq!(composer(&view, cx), "/com");
+            // 見えていない補完を Tab で入れない（メニューを閉じるだけ）
+            click(cx, button(1, "Default"));
+            type_text(cx, "tab");
+            assert!(!rendered(cx, menu("mode")));
+            assert_eq!(composer(&view, cx), "/com");
+            assert!(rendered(cx, "chat-completions".into()));
         }
 
         #[gpui::test]
@@ -2995,6 +3016,353 @@ mod tests {
             cx.run_until_parked();
             assert!(events.borrow().is_empty());
             assert!(rendered(cx, button(1, "Default")));
+        }
+
+        /// `prefix` に 0 からの番号を付けた `count` 個の名前（例: `numbered("o", 2)` は "o0", "o1"）。
+        fn numbered(prefix: &str, count: usize) -> Vec<String> {
+            (0..count).map(|i| format!("{prefix}{i}")).collect()
+        }
+
+        /// `key`・`cycle_key` を付けたドロップダウン。
+        fn keyed(dropdown: Dropdown, key: Option<&str>, cycle_key: Option<&str>) -> Dropdown {
+            Dropdown {
+                key: key.map(Into::into),
+                cycle_key: cycle_key.map(Into::into),
+                ..dropdown
+            }
+        }
+
+        /// mode（alt-m で開き shift-tab で切り替える）と model（alt-p で開く）。
+        fn keyed_mode_and_model() -> Vec<Dropdown> {
+            vec![
+                keyed(
+                    dropdown("mode", &["Default", "Plan", "Auto"], 0),
+                    Some("alt-m"),
+                    Some("shift-tab"),
+                ),
+                keyed(
+                    dropdown("model", &["Opus", "Sonnet"], 0),
+                    Some("alt-p"),
+                    None,
+                ),
+            ]
+        }
+
+        fn open_with_keyed_dropdowns(
+            cx: &mut TestAppContext,
+        ) -> (Entity<ChatView>, Events, &mut VisualTestContext) {
+            let (view, events, cx) = open_chat(cx);
+            set_dropdowns(&view, cx, keyed_mode_and_model());
+            (view, events, cx)
+        }
+
+        fn highlighted(number: usize) -> String {
+            format!("chat-dropdown-highlighted:{number}")
+        }
+
+        #[gpui::test]
+        fn a_key_opens_the_menu_and_arrows_pick(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_with_keyed_dropdowns(cx);
+            // 下書きがあっても、メニューの Enter では送らない
+            input(cx, "hi");
+            let keys_before = composer_keys(&view, cx).len();
+            type_text(cx, "alt-m");
+            assert!(rendered(cx, menu("mode")));
+            // 選ばれている行がハイライトされている
+            assert!(rendered(cx, highlighted(1)));
+            assert!(rendered(cx, "chat-composer-hint:dropdown".into()));
+            // もう一度押すと閉じる
+            type_text(cx, "alt-m");
+            assert!(!rendered(cx, menu("mode")));
+            // 別のドロップダウンのキーで切り替わる
+            type_text(cx, "alt-m alt-p");
+            assert!(!rendered(cx, menu("mode")));
+            assert!(rendered(cx, menu("model")));
+            type_text(cx, "alt-p");
+            // ↑↓ でハイライトが動き、端で回り込む
+            type_text(cx, "alt-m down");
+            assert!(rendered(cx, highlighted(2)));
+            type_text(cx, "down down");
+            assert!(rendered(cx, highlighted(1)));
+            type_text(cx, "up");
+            assert!(rendered(cx, highlighted(3)));
+            assert!(rendered(cx, "chat-dropdown-selected:1".into()));
+            // Enter で選ぶ
+            type_text(cx, "enter");
+            assert_eq!(*events.borrow(), [select("mode", "auto")]);
+            assert!(!rendered(cx, menu("mode")));
+            assert!(rendered(cx, button(1, "Auto")));
+            // 選ばれているものの Enter は閉じるだけ
+            type_text(cx, "alt-m enter");
+            assert!(!rendered(cx, menu("mode")));
+            assert_eq!(events.borrow().len(), 1);
+            assert_eq!(composer(&view, cx), "hi");
+            // ここまでのキーは入力欄に届かない
+            assert_eq!(composer_keys(&view, cx).len(), keys_before);
+            // ほかのキー（修飾キー付きの矢印も）は閉じたうえで入力欄へ
+            type_text(cx, "alt-m left");
+            assert!(!rendered(cx, menu("mode")));
+            type_text(cx, "alt-m shift-down");
+            assert!(!rendered(cx, menu("mode")));
+            assert_eq!(
+                composer_keys(&view, cx)[keys_before..],
+                ["left", "shift-down"]
+            );
+            assert_eq!(events.borrow().len(), 1);
+        }
+
+        #[gpui::test]
+        fn keys_match_without_the_typed_character(cx: &mut TestAppContext) {
+            // macOS では option+m に "µ" が付いて届く
+            let (_view, _, cx) = open_with_keyed_dropdowns(cx);
+            cx.simulate_event(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke {
+                    modifiers: Modifiers {
+                        alt: true,
+                        ..Modifiers::none()
+                    },
+                    key: "m".into(),
+                    key_char: Some("µ".into()),
+                },
+                is_held: false,
+            });
+            cx.run_until_parked();
+            assert!(rendered(cx, menu("mode")));
+        }
+
+        #[gpui::test]
+        fn the_highlight_follows_replaced_options(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_with_keyed_dropdowns(cx);
+            let mode = |labels: &[&str], selected: usize| {
+                keyed(dropdown("mode", labels, selected), Some("alt-m"), None)
+            };
+            type_text(cx, "alt-m down");
+            assert!(rendered(cx, highlighted(2)));
+            // 並べ替えても同じ value の行がハイライトのまま
+            set_dropdowns(&view, cx, vec![mode(&["Plan", "Default", "Auto"], 1)]);
+            assert!(rendered(cx, highlighted(1)));
+            type_text(cx, "enter");
+            assert_eq!(*events.borrow(), [select("mode", "plan")]);
+            // ハイライトの value が消えたら、選ばれている行に戻る
+            type_text(cx, "alt-m down");
+            assert!(rendered(cx, highlighted(2)));
+            set_dropdowns(&view, cx, vec![mode(&["Auto", "Plan"], 0)]);
+            assert!(rendered(cx, highlighted(1)));
+            type_text(cx, "enter");
+            assert_eq!(events.borrow().len(), 1);
+        }
+
+        #[gpui::test]
+        fn the_cycle_key_selects_the_next_option(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_with_keyed_dropdowns(cx);
+            type_text(cx, "shift-tab");
+            assert!(rendered(cx, button(1, "Plan")));
+            type_text(cx, "shift-tab shift-tab");
+            assert_eq!(
+                *events.borrow(),
+                [
+                    select("mode", "plan"),
+                    select("mode", "auto"),
+                    select("mode", "default")
+                ]
+            );
+            // キーは入力欄に届かない
+            assert!(composer_keys(&view, cx).is_empty());
+            // 開いているメニューは閉じる
+            type_text(cx, "alt-p shift-tab");
+            assert!(!rendered(cx, menu("model")));
+            assert!(rendered(cx, button(1, "Plan")));
+            // option が 1 つなら何もしない
+            set_dropdowns(
+                &view,
+                cx,
+                vec![keyed(
+                    dropdown("mode", &["Default"], 0),
+                    None,
+                    Some("shift-tab"),
+                )],
+            );
+            type_text(cx, "shift-tab");
+            assert_eq!(events.borrow().len(), 4);
+        }
+
+        #[gpui::test]
+        fn dropdown_keys_work_while_a_request_waits(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_with_keyed_dropdowns(cx);
+            apply(
+                &view,
+                cx,
+                ask_change(0, &[("Allow", false), ("Deny", true)]),
+            );
+            // メニューの ↓・Enter はリクエストに届かない
+            type_text(cx, "alt-m down enter");
+            assert_eq!(*events.borrow(), [select("mode", "plan")]);
+            type_text(cx, "shift-tab");
+            assert_eq!(events.borrow().len(), 2);
+            // 閉じた後の数字キーはリクエストに効く
+            type_text(cx, "2");
+            assert!(rendered(cx, "chat-ask-0-message:2".into()));
+        }
+
+        #[gpui::test]
+        fn dropdown_keys_are_ignored_while_composing(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_with_keyed_dropdowns(cx);
+            set_preedit(&view, cx, "に");
+            type_text(cx, "alt-m shift-tab");
+            assert!(!rendered(cx, menu("mode")));
+            assert!(events.borrow().is_empty());
+            // キーは IME（入力欄）へ届く
+            assert_eq!(composer_keys(&view, cx), ["alt-m", "shift-tab"]);
+        }
+
+        /// `row` の上下が `menu` の中に収まっているか。
+        fn inside(row: gpui::Bounds<Pixels>, menu: gpui::Bounds<Pixels>) -> bool {
+            row.top() >= menu.top() - px(0.5) && row.bottom() <= menu.bottom() + px(0.5)
+        }
+
+        #[gpui::test]
+        fn the_highlighted_option_is_visible(cx: &mut TestAppContext) {
+            let (view, _, cx) = open_chat(cx);
+            let labels = numbered("o", 20);
+            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let long = |id: &str, selected: usize, key: &str| {
+                keyed(dropdown(id, &labels, selected), Some(key), None)
+            };
+            set_dropdowns(
+                &view,
+                cx,
+                vec![long("a", 0, "alt-a"), long("b", 0, "alt-b")],
+            );
+            let visible = |cx: &mut VisualTestContext, id: &str, index: usize| {
+                let row = bounds(cx, option(index + 1, &format!("o{index}")));
+                inside(row, bounds(cx, menu(id)))
+            };
+            type_text(cx, "alt-a");
+            assert!(visible(cx, "a", 0));
+            assert!(!visible(cx, "a", 15));
+            for _ in 0..15 {
+                type_text(cx, "down");
+            }
+            // 位置を測るテストなので、別のウィンドウで描き直す rendered は使わない
+            assert!(drawn(cx, highlighted(16)));
+            assert!(visible(cx, "a", 15));
+            assert!(!visible(cx, "a", 0));
+            // 別のメニューは前の位置を持ち越さない
+            type_text(cx, "escape alt-b");
+            assert!(visible(cx, "b", 0));
+            // 選ばれている行は、一番上までスクロールした状態から開いた直後に見える
+            type_text(cx, "escape");
+            set_dropdowns(
+                &view,
+                cx,
+                vec![long("a", 15, "alt-a"), long("b", 0, "alt-b")],
+            );
+            type_text(cx, "alt-a");
+            assert!(visible(cx, "a", 15));
+            assert!(!visible(cx, "a", 0));
+            // 回り込んでも見える
+            type_text(cx, "escape alt-b up");
+            assert!(drawn(cx, highlighted(20)));
+            assert!(visible(cx, "b", 19));
+            type_text(cx, "down");
+            assert!(visible(cx, "b", 0));
+        }
+
+        #[gpui::test]
+        fn text_input_closes_the_menu(cx: &mut TestAppContext) {
+            // Wayland の IME は KeyDown を送らずに文字だけを送ることがある
+            let (view, _, cx) = open_with_keyed_dropdowns(cx);
+            let composer = composer_entity(&view, cx);
+            click(cx, button(1, "Default"));
+            assert!(rendered(cx, menu("mode")));
+            composer.update_in(cx, |composer, window, cx| {
+                composer.replace_text_in_range(None, "a", window, cx)
+            });
+            cx.run_until_parked();
+            assert!(!rendered(cx, menu("mode")));
+            click(cx, button(1, "Default"));
+            assert!(rendered(cx, menu("mode")));
+            set_preedit(&view, cx, "に");
+            assert!(!rendered(cx, menu("mode")));
+        }
+
+        /// 高さの低いペイン（はみ出しを切る）の中のチャットビュー。
+        struct ShortPane {
+            chat: Entity<ChatView>,
+        }
+
+        impl Render for ShortPane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex().flex_col().justify_end().child(
+                    div()
+                        .debug_selector(|| "short-pane".into())
+                        .h(px(160.0))
+                        .overflow_hidden()
+                        .child(self.chat.clone()),
+                )
+            }
+        }
+
+        #[gpui::test]
+        fn menus_and_popups_are_not_clipped_by_short_panes(cx: &mut TestAppContext) {
+            let (pane, cx) = cx.add_window_view(|window, cx| ShortPane {
+                chat: cx.new(|cx| ChatView::new(&Config::default(), window, cx)),
+            });
+            let view = pane.read_with(cx, |pane, _| pane.chat.clone());
+            let events = collect_events(&view, cx);
+            cx.update(|window, cx| {
+                window.focus(&view.focus_handle(cx));
+                window.activate_window();
+            });
+            cx.run_until_parked();
+            let labels = numbered("o", 8);
+            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+            set_dropdowns(
+                &view,
+                cx,
+                vec![keyed(dropdown("mode", &labels, 7), Some("alt-m"), None)],
+            );
+            let pane_bounds = bounds(cx, "short-pane".into());
+            // メニューの一番上の行はペインの外にはみ出す
+            type_text(cx, "alt-m");
+            let top = bounds(cx, option(1, "o0"));
+            assert!(
+                top.center().y < pane_bounds.top(),
+                "{top:?} {pane_bounds:?}"
+            );
+            click(cx, option(1, "o0"));
+            assert_eq!(*events.borrow(), [select("mode", "o0")]);
+            // 補完のポップアップも同じ
+            let commands: Vec<crate::chat::CompletionItem> = numbered("c", 8)
+                .iter()
+                .map(|label| label.as_str().into())
+                .collect();
+            apply(
+                &view,
+                cx,
+                ChatChange::Completions {
+                    trigger: Trigger::Command,
+                    items: commands,
+                },
+            );
+            input(cx, "/c");
+            let row = bounds(cx, "chat-completion-row:0:c0".into());
+            assert!(
+                row.center().y < pane_bounds.top(),
+                "{row:?} {pane_bounds:?}"
+            );
+            click(cx, "chat-completion-row:0:c0".into());
+            assert_eq!(composer(&view, cx), "/c0 ");
+        }
+
+        #[gpui::test]
+        fn sending_clears_the_undo_history(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            input(cx, "hi");
+            type_text(cx, "enter");
+            assert_eq!(*events.borrow(), [submit("hi")]);
+            type_text(cx, "secondary-z");
+            assert_eq!(composer(&view, cx), "");
         }
     }
 }

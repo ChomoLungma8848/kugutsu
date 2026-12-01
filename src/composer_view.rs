@@ -38,6 +38,11 @@ pub enum ComposerEvent {
     /// `@` の補完で、この label のファイルが選ばれた。入力欄は語を消しただけで、
     /// どう扱うか（チップにするなど）は受け取った側が決める。
     FilePicked(String),
+    /// 入力ハンドラ（IME の確定・変換中の文字、文字のキー）に文字が届いた。使えないとき（書き込まない
+    /// とき）も知らせる。Wayland の IME はキーの KeyDown を送らずに文字だけを送ることがあるので、
+    /// 親はキーの代わりにこれで開いているメニューを閉じる。キーによる編集や [`ComposerView::set_text`] の
+    /// ようなプログラムからの書き換えでは知らせない（それらでメニューを閉じないため）。
+    TextInput,
 }
 
 /// 補完のポップアップの 1 行（親が描く）。
@@ -119,19 +124,37 @@ struct Layout {
     bounds: Bounds<Pixels>,
 }
 
+/// シェイプする中身（[`TextBuffer`] のうちレイアウトに要るものだけ。計測のために複製する）。
+#[derive(Clone)]
+struct Content {
+    text: SharedString,
+    marked: Option<Range<usize>>,
+    version: u64,
+}
+
+impl Content {
+    fn of(buffer: &TextBuffer) -> Self {
+        Self {
+            text: SharedString::from(buffer.text().to_string()),
+            marked: buffer.marked(),
+            version: buffer.version(),
+        }
+    }
+}
+
 impl Layout {
     /// 計測・描画・取り直しのすべてがこれでシェイプする（折り返しを一致させるため）。
     fn build(
-        buffer: &TextBuffer,
+        content: &Content,
         style: ShapeStyle,
         width: Option<Pixels>,
         bounds: Bounds<Pixels>,
         window: &Window,
     ) -> Self {
-        let lines = shape(buffer.text(), buffer.marked(), &style, width, window);
+        let lines = shape(&content.text, content.marked.clone(), &style, width, window);
         let rows = rows_of(&lines);
         Self {
-            version: buffer.version(),
+            version: content.version,
             style,
             width,
             lines,
@@ -232,7 +255,7 @@ impl Layout {
 
 /// テキストを論理行ごとにシェイプして折り返す。変換中の範囲には下線を引く。
 fn shape(
-    text: &str,
+    text: &SharedString,
     marked: Option<Range<usize>>,
     style: &ShapeStyle,
     width: Option<Pixels>,
@@ -263,13 +286,7 @@ fn shape(
     };
     window
         .text_system()
-        .shape_text(
-            SharedString::from(text.to_string()),
-            style.font_size,
-            &runs,
-            width,
-            None,
-        )
+        .shape_text(text.clone(), style.font_size, &runs, width, None)
         .map(|lines| lines.into_vec())
         .unwrap_or_default()
 }
@@ -419,8 +436,7 @@ impl ComposerView {
 
     /// 中身を置き換え、カーソルを末尾に置く。変換中の文字は捨てる。
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
-        self.buffer.clear();
-        self.buffer.insert(&text);
+        self.buffer.set_text(&text);
         self.dragging = false;
         self.edited(cx);
         // 戻した下書きでは勝手に開かない（使えるか・補完が有効かに関係なく閉じた扱いにする）
@@ -683,7 +699,7 @@ impl ComposerView {
         let layout = self.layout.as_mut()?;
         if layout.version != self.buffer.version() {
             *layout = Layout::build(
-                &self.buffer,
+                &Content::of(&self.buffer),
                 layout.style.clone(),
                 layout.width,
                 layout.bounds,
@@ -793,12 +809,63 @@ impl ComposerView {
             }
             EditKey::Paste => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.buffer.insert(&normalize_newlines(&text));
+                    self.buffer.paste(&normalize_newlines(&text));
                     self.edited(cx);
                 }
             }
             EditKey::Tab | EditKey::Ignore => {}
+            EditKey::WordLeft { extend } => {
+                self.buffer.move_word_left(extend);
+                self.moved(Affinity::Downstream, cx);
+            }
+            EditKey::WordRight { extend } => {
+                self.buffer.move_word_right(extend);
+                self.moved(Affinity::Downstream, cx);
+            }
+            EditKey::DeleteWordBackward => {
+                self.buffer.delete_word_backward();
+                self.edited(cx);
+            }
+            EditKey::DeleteWordForward => {
+                self.buffer.delete_word_forward();
+                self.edited(cx);
+            }
+            EditKey::DocStart { extend } => {
+                self.buffer.move_to(0, extend);
+                self.moved(Affinity::Downstream, cx);
+            }
+            EditKey::DocEnd { extend } => {
+                self.buffer.move_to(self.buffer.text().len(), extend);
+                self.moved(Affinity::Downstream, cx);
+            }
+            EditKey::DeleteToRowStart => self.delete_to_row_start(window, cx),
+            EditKey::Undo => {
+                if self.buffer.undo() {
+                    self.edited(cx);
+                }
+            }
+            EditKey::Redo => {
+                if self.buffer.redo() {
+                    self.edited(cx);
+                }
+            }
         }
+    }
+
+    /// 選択があれば消し、無ければカーソルの表示行の先頭まで消す。表示行の先頭にいれば前の書記素を
+    /// 消す（改行の直後なら改行、折り返しなら前の表示行の最後の書記素）。
+    fn delete_to_row_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (cursor, affinity) = (self.buffer.cursor(), self.affinity);
+        let Some(layout) = self.fresh_layout(window) else {
+            return;
+        };
+        let start = layout.rows[layout.row_index(cursor, affinity)].start;
+        if start < cursor || !self.buffer.selection().is_empty() {
+            self.buffer.delete_backward_to(start);
+        } else {
+            self.buffer.backspace();
+        }
+        self.edited(cx);
     }
 
     /// 選択をクリップボードに書く。選択が無ければ何もせず false。
@@ -942,7 +1009,13 @@ impl ComposerView {
         style: ShapeStyle,
         window: &mut Window,
     ) -> TextPaint {
-        let layout = Layout::build(&self.buffer, style, Some(bounds.size.width), bounds, window);
+        let layout = Layout::build(
+            &Content::of(&self.buffer),
+            style,
+            Some(bounds.size.width),
+            bounds,
+            window,
+        );
         let line_height = layout.line_height();
         if self.autoscroll {
             self.autoscroll = false;
@@ -1124,6 +1197,7 @@ impl EntityInputHandler for ComposerView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        cx.emit(ComposerEvent::TextInput);
         // 使えないときは IME の確定も入れない
         if !self.enabled {
             return;
@@ -1146,6 +1220,7 @@ impl EntityInputHandler for ComposerView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        cx.emit(ComposerEvent::TextInput);
         if !self.enabled {
             return;
         }
@@ -1279,7 +1354,7 @@ impl Element for ComposerText {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let view = self.view.read(cx);
-        let buffer = view.buffer.clone();
+        let content = Content::of(&view.buffer);
         let shape_style = Self::style(view, window);
         let mut style = Style::default();
         style.size.width = relative(1.).into();
@@ -1291,7 +1366,7 @@ impl Element for ComposerText {
                     _ => None,
                 });
                 let bounds = Bounds::default();
-                let layout = Layout::build(&buffer, shape_style.clone(), width, bounds, window);
+                let layout = Layout::build(&content, shape_style.clone(), width, bounds, window);
                 let rows = layout.rows.len().clamp(1, MAX_LINES);
                 size(
                     width.unwrap_or_default(),
@@ -1810,6 +1885,200 @@ mod tests {
         cx.simulate_keystrokes("down home");
         assert_eq!(cursor(&composer, cx), 8);
         assert_eq!(row_of(cursor_bounds(&composer, cx), cx), 2);
+    }
+
+    /// この OS の単語の修飾キー。
+    fn word_modifier() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "alt"
+        } else {
+            "ctrl"
+        }
+    }
+
+    #[gpui::test]
+    fn word_keys_move_and_delete(cx: &mut TestAppContext) {
+        let (composer, cx) = open(cx);
+        let word = word_modifier();
+        let keys = |cx: &mut VisualTestContext, keys: &str| {
+            cx.simulate_keystrokes(&keys.replace("word", word));
+        };
+        type_text(&composer, cx, "foo bar.baz qux");
+        keys(cx, "word-left");
+        assert_eq!(cursor(&composer, cx), 12);
+        keys(cx, "word-shift-left");
+        assert_eq!(selection(&composer, cx), 4..12);
+        // 選択があれば後ろの端から動く
+        keys(cx, "word-right");
+        assert_eq!(cursor(&composer, cx), 15);
+        keys(cx, "word-backspace");
+        assert_eq!(text(&composer, cx), "foo bar.baz ");
+        keys(cx, "home word-delete");
+        assert_eq!(
+            (text(&composer, cx), cursor(&composer, cx)),
+            (" bar.baz ".into(), 0)
+        );
+        keys(cx, "word-shift-right");
+        assert_eq!(selection(&composer, cx), 0..8);
+        // 消した単語は 1 回ずつ戻る（間でカーソルを動かした）
+        keys(cx, "secondary-z");
+        assert_eq!(text(&composer, cx), "foo bar.baz ");
+        keys(cx, "secondary-z");
+        assert_eq!(text(&composer, cx), "foo bar.baz qux");
+    }
+
+    #[gpui::test]
+    fn undo_and_redo_keys(cx: &mut TestAppContext) {
+        let (composer, cx) = open(cx);
+        // 1 文字ずつ打った文字は 1 つにまとまる
+        cx.simulate_input("ab");
+        cx.simulate_keystrokes("shift-enter");
+        cx.simulate_input("cd");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(&composer, cx), "ab\n");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(&composer, cx), "ab");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(&composer, cx), "");
+        cx.simulate_keystrokes("secondary-shift-z");
+        assert_eq!(text(&composer, cx), "ab");
+        if !cfg!(target_os = "macos") {
+            cx.simulate_keystrokes("ctrl-y");
+            assert_eq!(text(&composer, cx), "ab\n");
+        }
+        // 取り出したり置き換えたりした後は戻らない
+        composer.update(cx, |composer, cx| composer.take(cx));
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(&composer, cx), "");
+        composer.update(cx, |composer, cx| composer.set_text("draft".into(), cx));
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(&composer, cx), "draft");
+        assert_eq!(cursor(&composer, cx), 5);
+        // 1 文字の貼り付けも、前後に打った文字とは別に戻る
+        composer.update(cx, |composer, cx| composer.set_text(String::new(), cx));
+        cx.write_to_clipboard(ClipboardItem::new_string("b".into()));
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("secondary-v");
+        cx.simulate_input("c");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(&composer, cx), "ab");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(&composer, cx), "a");
+    }
+
+    #[gpui::test]
+    fn platform_line_keys(cx: &mut TestAppContext) {
+        let (composer, cx) = open_narrow(cx, 4);
+        type_text(&composer, cx, "abcdefghij");
+        // "abcd" "efgh" "ij" の 2 行目の途中
+        let point = position(cx, 1, 2.0);
+        cx.simulate_click(point, Modifiers::none());
+        assert_eq!(cursor(&composer, cx), 6);
+        if cfg!(target_os = "macos") {
+            cx.simulate_keystrokes("cmd-right");
+            assert_eq!(cursor(&composer, cx), 8);
+            assert_eq!(row_of(cursor_bounds(&composer, cx), cx), 1);
+            cx.simulate_keystrokes("cmd-left");
+            assert_eq!(cursor(&composer, cx), 4);
+            cx.simulate_keystrokes("cmd-shift-down");
+            assert_eq!(selection(&composer, cx), 4..10);
+            cx.simulate_keystrokes("cmd-up");
+            assert_eq!(selection(&composer, cx), 0..0);
+            // 3 行目の先頭では、前の表示行の最後の書記素を消す
+            cx.simulate_keystrokes("cmd-down left left cmd-backspace");
+            assert_eq!(text(&composer, cx), "abcdefgij");
+        } else {
+            // macOS 以外では cmd の割り当ては無く、文字も入らない
+            cx.simulate_keystrokes("cmd-right cmd-up cmd-backspace");
+            assert_eq!(
+                (text(&composer, cx), cursor(&composer, cx)),
+                ("abcdefghij".into(), 6)
+            );
+        }
+    }
+
+    fn delete_to_row_start(composer: &Entity<ComposerView>, cx: &mut VisualTestContext) {
+        composer.update_in(cx, |composer, window, cx| {
+            composer.delete_to_row_start(window, cx)
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn delete_to_row_start_removes_the_visual_line_before_the_cursor(cx: &mut TestAppContext) {
+        let (composer, cx) = open_narrow(cx, 4);
+        type_text(&composer, cx, "abcdefghij");
+        // "abcd" "efgh" "ij" の 2 行目の途中から、その表示行の先頭まで
+        let point = position(cx, 1, 2.0);
+        cx.simulate_click(point, Modifiers::none());
+        delete_to_row_start(&composer, cx);
+        assert_eq!(
+            (text(&composer, cx), cursor(&composer, cx)),
+            ("abcdghij".into(), 4)
+        );
+        // 折り返した表示行の先頭では、前の表示行の最後の書記素を消す
+        assert_eq!(row_of(cursor_bounds(&composer, cx), cx), 1);
+        delete_to_row_start(&composer, cx);
+        assert_eq!(
+            (text(&composer, cx), cursor(&composer, cx)),
+            ("abcghij".into(), 3)
+        );
+        // 続けて消したものは 1 回の undo で戻る
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(&composer, cx), "abcdefghij");
+        // 改行の直後では改行を消す
+        composer.update(cx, |composer, cx| composer.set_text("ab\ncd".into(), cx));
+        cx.run_until_parked();
+        delete_to_row_start(&composer, cx);
+        assert_eq!(text(&composer, cx), "ab\n");
+        delete_to_row_start(&composer, cx);
+        assert_eq!(text(&composer, cx), "ab");
+        delete_to_row_start(&composer, cx);
+        assert_eq!(text(&composer, cx), "");
+        // 先頭では何もしない
+        delete_to_row_start(&composer, cx);
+        assert_eq!(text(&composer, cx), "");
+        // 選択があれば選択を消す
+        type_text(&composer, cx, "abc");
+        cx.simulate_keystrokes("shift-left");
+        delete_to_row_start(&composer, cx);
+        assert_eq!(text(&composer, cx), "ab");
+    }
+
+    /// 入力欄が知らせたイベントを集める。
+    fn events(
+        composer: &Entity<ComposerView>,
+        cx: &mut VisualTestContext,
+    ) -> Rc<RefCell<Vec<ComposerEvent>>> {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(composer, move |_, event, _| {
+                sink.borrow_mut().push(event.clone())
+            })
+            .detach()
+        });
+        events
+    }
+
+    #[gpui::test]
+    fn input_handler_writes_emit_text_input(cx: &mut TestAppContext) {
+        let (composer, cx) = open(cx);
+        let events = events(&composer, cx);
+        type_text(&composer, cx, "a");
+        assert_eq!(*events.borrow(), [ComposerEvent::TextInput]);
+        set_preedit(&composer, cx, "に");
+        assert_eq!(*events.borrow(), vec![ComposerEvent::TextInput; 2]);
+        // キーの編集やプログラムからの書き換えでは知らせない
+        composer.update(cx, |composer, cx| composer.set_text("xy".into(), cx));
+        cx.simulate_keystrokes("backspace left secondary-z");
+        assert_eq!(*events.borrow(), vec![ComposerEvent::TextInput; 2]);
+        // 使えないときも知らせる（書き込みはしない）
+        composer.update(cx, |composer, cx| composer.set_enabled(false, cx));
+        type_text(&composer, cx, "b");
+        set_preedit(&composer, cx, "に");
+        assert_eq!(*events.borrow(), vec![ComposerEvent::TextInput; 4]);
+        assert_eq!(text(&composer, cx), "xy");
     }
 
     #[gpui::test]
@@ -2383,6 +2652,18 @@ mod tests {
             assert!(submitted.borrow().is_empty());
             keys(cx, "enter");
             assert_eq!(*submitted.borrow(), ["/compact "]);
+        }
+
+        #[gpui::test]
+        fn undo_after_picking_restores_the_typed_word(cx: &mut TestAppContext) {
+            let (composer, cx) = open_with_items(cx);
+            cx.simulate_input("/co");
+            keys(cx, "tab");
+            assert_eq!(text(&composer, cx), "/compact ");
+            keys(cx, "secondary-z");
+            assert_eq!(text(&composer, cx), "/co");
+            keys(cx, "secondary-z");
+            assert_eq!(text(&composer, cx), "");
         }
 
         #[gpui::test]

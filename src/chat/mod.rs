@@ -199,6 +199,17 @@ pub struct Dropdown {
     pub options: Vec<DropdownOption>,
     /// 選ばれている option の位置。
     pub selected: usize,
+    /// メニューを開閉するキー（例: "alt-p"）。gpui のキーの表記で、解析できることは確かめてある。
+    pub key: Option<String>,
+    /// 次の option を選ぶキー（例: permission mode の "shift-tab"）。
+    pub cycle_key: Option<String>,
+}
+
+impl Dropdown {
+    /// 選ばれている option の value。
+    pub fn selected_value(&self) -> &str {
+        &self.options[self.selected].value
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
