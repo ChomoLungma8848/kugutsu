@@ -218,3 +218,4 @@ PR はマージしない。マージはユーザーが行う。worktree はマ�
 - CI の失敗が変更と関係なく、自分では直せない
 - `<upstream>` や `<push-owner>` を求めるコマンドが何も出さず、原因を解決できない
 - 手順 7 の PR 作成が、`--head <owner>:<branch>` で organization 所有のフォークを扱えないために失敗した
+verification line

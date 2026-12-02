@@ -20,3 +20,4 @@ build on *all* platforms but always fail on unsupported platforms.
    do so, this library will fail to compile on unsupported platforms.
 2. Alternatively, you can detect unsupported platforms at runtime by checking
    the `xattr::SUPPORTED_PLATFORM` boolean.
+verification line
