@@ -141,3 +141,4 @@ mod tests {
         assert_eq!(desktop_entry_value("Icon"), Some(APP_ID));
     }
 }
+// verification
