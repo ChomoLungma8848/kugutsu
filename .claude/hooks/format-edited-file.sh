@@ -32,3 +32,4 @@ if ! out=$("${cmd[@]}" 2>&1); then
   echo "$out" >&2
   exit 2
 fi
+# v
