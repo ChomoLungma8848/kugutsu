@@ -1,7 +1,7 @@
 name: CI
 
 # 変更ファイルがすべて paths-ignore に当たるときはワークフローを起動しない。
-# これらのファイルはどのジョブ（cargo のビルド・テスト、treefmt を含む nix flake check、nix build）も読まない。
+# これらのファイルはどのジョブ（cargo のビルド・テスト、treefmt を含む nix flake check、nix build）の結果にも影響しない（中身を使わない）。
 # - push と pull_request の 2 つのリストは同じに保つ
 # - ビルドやテストが読むファイル（include_str! やテストデータ）や、treefmt・flake の checks の対象を増やしたら、このリストを見直す
 # - required status checks を導入すると、スキップされた PR のチェックは pending のままになる。
