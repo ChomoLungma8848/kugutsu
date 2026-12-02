@@ -36,13 +36,13 @@ const TRANSCRIPT_PADDING: f32 = 20.0;
 const CARD_RADIUS: f32 = 8.0;
 /// 補足の文字を本文より小さくする割合。
 const SMALL: f32 = 0.85;
-/// 許可のリクエストの選択肢に添える説明の大きさ（label の `SMALL` よりさらに小さくする）。
+/// リクエストの選択肢に添える説明の大きさ（label の `SMALL` よりさらに小さくする）。
 const SMALLER: f32 = 0.75;
 /// 説明付きの選択肢を縦に並べた列の高さの上限（本文の文字の大きさの何倍か）。
 const ASK_OPTIONS_MAX_HEIGHT: f32 = 18.0;
-/// 許可のリクエストの body（Markdown）の高さの上限（本文の文字の大きさの何倍か）。
+/// リクエストの body（Markdown）の高さの上限（本文の文字の大きさの何倍か）。
 const ASK_BODY_MAX_HEIGHT: f32 = 16.0;
-/// 許可のリクエストのカードに敷く色の濃さ。
+/// リクエストのカードに敷く色の濃さ。
 const ASK_TINT: f32 = 0.08;
 
 /// 入力欄の使い方。チャットビューの状態から決まり、[`ChatView::sync_composer`] が入力欄を
@@ -51,7 +51,7 @@ const ASK_TINT: f32 = 0.08;
 enum ComposerMode {
     /// 本文を書く。`draft` は空。
     Normal,
-    /// 許可のリクエストに答えるのを待つ。入力欄は空で使えず、本文は `draft` に退避する。
+    /// リクエストに答えるのを待つ。入力欄は空で使えず、本文は `draft` に退避する。
     Waiting,
     /// リクエストの option に付けるメッセージを書く。本文は `draft` に退避したまま。
     Message,
@@ -100,7 +100,7 @@ pub struct ChatView {
     composer: Entity<ComposerView>,
     /// 入力欄を今どう使っているか（`sync_composer` が最後に合わせたもの）。
     composer_mode: ComposerMode,
-    /// 許可のリクエストで、メッセージを書いている option（1 始まり）。`multiple` のリクエストでは、
+    /// リクエストで、メッセージを書いている option（1 始まり）。`multiple` のリクエストでは、
     /// 送った後にメッセージを書いていることを表し、チェックした中で最初の message の option になる。
     message_option: Option<usize>,
     /// `multiple` のリクエストでチェックした option（1 始まり、昇順）と、そのリクエストの番号。
@@ -116,9 +116,9 @@ pub struct ChatView {
     menu: Option<OpenMenu>,
     /// 開いているメニューのスクロール（開くたびに選んでいる行が見える位置に合わせる）。
     menu_scroll: ScrollHandle,
-    /// 許可のリクエストで、縦に並べた選択肢の列のスクロール（リクエストが替わったら先頭に戻す）。
+    /// リクエストで、縦に並べた選択肢の列のスクロール（リクエストが替わったら先頭に戻す）。
     ask_scroll: ScrollHandle,
-    /// 許可のリクエストの body のスクロール。ビューが持ち、タブを切り替えて戻っても位置を保つ
+    /// リクエストの body のスクロール。ビューが持ち、タブを切り替えて戻っても位置を保つ
     /// （リクエストが替わったら先頭に戻す）。
     ask_body_scroll: ScrollHandle,
     /// reload で Lua から切り離された。
@@ -778,7 +778,7 @@ impl ChatView {
         )
     }
 
-    /// 許可のリクエストの選択肢 1 つ分のボタン。1 段目に label と番号（`multiple` のリクエストでは
+    /// リクエストの選択肢 1 つ分のボタン。1 段目に label と番号（`multiple` のリクエストでは
     /// 先頭にチェックボックス）、2 段目に説明。
     fn render_ask_option(
         &self,
@@ -960,6 +960,14 @@ impl ChatView {
                 .border_1()
                 .border_color(rgb(tint))
                 .bg(with_alpha(tint, ASK_TINT))
+                // header はタイトルの行の上に、自分の行で出す（タイトルと幅を取り合わない）。
+                // 長ければカードの幅で 1 行に切り詰める
+                .children(ask.header.as_ref().map(|header| {
+                    div().flex().child(tagged(
+                        self.chip().truncate().child(header.clone()),
+                        format!("{prefix}-header:{header}"),
+                    ))
+                }))
                 .child(tagged(
                     div()
                         .flex()
@@ -972,17 +980,28 @@ impl ChatView {
                                 .size(px(16.0))
                                 .text_color(rgb(tint)),
                         )
-                        .child(
+                        // 残りの幅を取って tool を右端に寄せ、長ければ折り返す（文字は折り返さない
+                        // 幅より縮まないので、`min_w(0)` で縮められるようにする）。tool は縮めず、
+                        // 長ければ行の 3 割で切り詰めて、タイトルの幅を残す
+                        .child(tagged(
                             div()
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(ask.title.clone()),
-                        )
-                        .child(div().flex_1())
-                        .children(ask.tool.clone().map(|tool| {
-                            div()
-                                .text_size(small)
-                                .text_color(rgb(ui.inactive_foreground))
-                                .child(tool)
+                            format!("{prefix}-title-text"),
+                        ))
+                        .children(ask.tool.as_ref().map(|tool| {
+                            tagged(
+                                div()
+                                    .flex_none()
+                                    .max_w(relative(0.3))
+                                    .truncate()
+                                    .text_size(small)
+                                    .text_color(rgb(ui.inactive_foreground))
+                                    .child(tool.clone()),
+                                format!("{prefix}-tool:{tool}"),
+                            )
                         })),
                     format!("{prefix}-title"),
                 ))
@@ -1076,7 +1095,7 @@ impl ChatView {
             .into_any_element()
     }
 
-    /// チップの土台（transcript の user のチップと入力欄のチップで共用する）。
+    /// チップの土台（transcript の user のチップ、入力欄のチップ、リクエストの header で共用する）。
     fn chip(&self) -> Div {
         div()
             .px(px(6.0))
@@ -1376,6 +1395,7 @@ mod tests {
     fn described_ask(options: &[(&str, bool, Option<&str>)]) -> Ask {
         Ask {
             title: "Run this command?".into(),
+            header: None,
             tool: Some("Bash".into()),
             input: Some("cargo test".into()),
             description: Some("Runs the tests".into()),
@@ -2099,6 +2119,146 @@ mod tests {
             assert!(!rendered(cx, format!("chat-ask-{id}-body")));
             assert_eq!(bounds(cx, format!("chat-ask-{id}")).size.height, height);
         }
+    }
+
+    #[gpui::test]
+    fn ask_tool_and_input_are_drawn_only_when_given(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        let both = ask(&[("Allow", false)]);
+        let asks = [
+            both.clone(),
+            Ask {
+                input: None,
+                ..both.clone()
+            },
+            Ask {
+                tool: None,
+                ..both.clone()
+            },
+            // 質問（AskUserQuestion など）のように、ツールもコマンドも無いリクエスト
+            Ask {
+                tool: None,
+                input: None,
+                ..both
+            },
+        ];
+        let expected: Vec<_> = asks
+            .iter()
+            .map(|ask| (ask.tool.is_some(), ask.input.is_some()))
+            .collect();
+        for (ask_id, ask) in (0..).zip(asks) {
+            apply(&view, cx, ChatChange::Ask { ask_id, ask });
+        }
+        for (id, (has_tool, has_input)) in (0..).zip(expected) {
+            if id > 0 {
+                // 前のリクエストに答えて、このリクエストを出す
+                type_text(cx, "1");
+            }
+            assert!(
+                rendered(cx, format!("chat-ask-{id}-title-text")),
+                "ask {id}"
+            );
+            assert_eq!(
+                rendered(cx, format!("chat-ask-{id}-tool:Bash")),
+                has_tool,
+                "ask {id}"
+            );
+            assert_eq!(
+                rendered(cx, format!("chat-ask-{id}-input")),
+                has_input,
+                "ask {id}"
+            );
+        }
+    }
+
+    /// AskUserQuestion のような質問（header があり、ツールもコマンドも無い）。
+    fn question(title: &str, header: Option<&str>) -> Ask {
+        Ask {
+            title: title.into(),
+            header: header.map(Into::into),
+            tool: None,
+            input: None,
+            description: None,
+            ..ask(&[("OAuth", false), ("Token", false)])
+        }
+    }
+
+    /// 1 行のままか（切り詰めると 0.5px ほど丸めが変わるので、1px 未満の差は許す）。
+    fn same_height(a: gpui::Bounds<gpui::Pixels>, b: gpui::Bounds<gpui::Pixels>) -> bool {
+        (a.size.height - b.size.height).abs() < px(1.0)
+    }
+
+    #[gpui::test]
+    fn ask_cards_fit_headers_titles_and_tools(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open_chat(cx);
+        cx.simulate_resize(size(px(240.0), px(480.0)));
+        let long_title = "Which way should we sign in ".repeat(10);
+        let long_header = "x".repeat(200);
+        // MCP のツールのような長い名前
+        let long_tool = format!("mcp__server__{}", "y".repeat(100));
+        let asks = [
+            question("Auth?", Some("Auth method")),
+            Ask {
+                tool: Some("Bash".into()),
+                ..question(&long_title, Some("Auth method"))
+            },
+            Ask {
+                tool: Some(long_tool.clone()),
+                ..question("Auth?", Some(&long_header))
+            },
+            question("Auth?", None),
+        ];
+        for (ask_id, ask) in (0..).zip(asks) {
+            apply(&view, cx, ChatChange::Ask { ask_id, ask });
+        }
+        // header はタイトルの行の上に、行の左端にそろえてチップで描く
+        let header = bounds(cx, "chat-ask-0-header:Auth method".into());
+        let title_row = bounds(cx, "chat-ask-0-title".into());
+        let title = bounds(cx, "chat-ask-0-title-text".into());
+        assert!(
+            header.bottom() <= title_row.top(),
+            "{header:?} {title_row:?}"
+        );
+        assert_eq!(header.left(), title_row.left());
+        // 長いタイトルは折り返してカードに収まり、tool はその右でカードの中に残る
+        type_text(cx, "1");
+        let card = bounds(cx, "chat-ask-1".into());
+        let wrapped_title = bounds(cx, "chat-ask-1-title-text".into());
+        let tool = bounds(cx, "chat-ask-1-tool:Bash".into());
+        assert!(
+            wrapped_title.size.height > title.size.height,
+            "{wrapped_title:?} {title:?}"
+        );
+        assert!(
+            wrapped_title.right() <= tool.left() && tool.right() <= card.right(),
+            "{wrapped_title:?} {tool:?} {card:?}"
+        );
+        // 長い header と長い tool は 1 行に切り詰めてカードからはみ出さず、タイトルは潰れない
+        // （1 行のときの高さは、ask 0 の header・タイトルと ask 1 の tool で比べる）
+        type_text(cx, "1");
+        let card = bounds(cx, "chat-ask-2".into());
+        let clipped_header = bounds(cx, format!("chat-ask-2-header:{long_header}"));
+        let clipped_tool = bounds(cx, format!("chat-ask-2-tool:{long_tool}"));
+        let short_title = bounds(cx, "chat-ask-2-title-text".into());
+        for (name, element) in [
+            ("header", clipped_header),
+            ("tool", clipped_tool),
+            ("title", short_title),
+        ] {
+            assert!(
+                element.right() <= card.right(),
+                "{name} {element:?} {card:?}"
+            );
+        }
+        assert!(short_title.right() <= clipped_tool.left());
+        assert!(same_height(clipped_header, header), "{clipped_header:?}");
+        assert!(same_height(clipped_tool, tool), "{clipped_tool:?}");
+        assert!(same_height(short_title, title), "{short_title:?} {title:?}");
+        // header が無ければチップを描かない（空のチップも描かない）
+        type_text(cx, "1");
+        assert!(rendered(cx, "chat-ask-3-title-text".into()));
+        assert!(!rendered(cx, "chat-ask-3-header:Auth method".into()));
+        assert!(!rendered(cx, "chat-ask-3-header:".into()));
     }
 
     #[gpui::test]
