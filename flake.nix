@@ -37,6 +37,7 @@
             rust-overlay.overlays.default
           ];
         };
+        # treefmt のフォーマッタや対象ファイルを増やしたら、.github/workflows/ci.yml の paths-ignore を見直す
         treefmt = {
           projectRootFile = "flake.nix";
           programs = {
@@ -46,6 +47,7 @@
         packages = {
           default = pkgs.callPackage ./nix/rust.nix { };
         };
+        # checks を増やしたり、checks が読むファイルを増やしたりしたら、.github/workflows/ci.yml の paths-ignore を見直す
         checks = {
           home-manager-module = pkgs.callPackage ./nix/home-manager-test.nix {
             inherit home-manager;
