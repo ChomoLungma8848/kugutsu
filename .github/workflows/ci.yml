@@ -1,9 +1,23 @@
 name: CI
 
+# Skip the workflow when every changed file is in paths-ignore: no job reads
+# them (cargo build/test, nix flake check incl. treefmt, nix build).
+# Review this list when the build or tests start reading more files
+# (include_str!, test fixtures) or treefmt gets more formatters.
+# If required status checks are added, skipped runs stay pending forever;
+# switch to per-job filtering with an always-reporting job then.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - ".claude/**"
+      - "LICENSE"
   pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - ".claude/**"
+      - "LICENSE"
 
 jobs:
   nix:

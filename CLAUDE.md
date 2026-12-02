@@ -44,6 +44,8 @@
 ## Pull Request
 
 - PR を出したら CI を監視し、すべてのジョブが終わるまで見届ける（例: `gh pr checks <番号> --watch`）
+  - 変更ファイル（`gh pr diff <番号> --name-only`）がすべて `.github/workflows/ci.yml` の `paths-ignore` に当たる PR では CI が起動せず、`gh pr checks` は no checks reported で終わる。これは正常で、監視するものはない
+  - それ以外の PR で no checks reported が出たら、ランの登録待ち。少し待ってから再び監視する
 - 失敗したジョブがあれば、ログ（例: `gh run view <run-id> --log-failed`）を読んで原因を調べる
   - 変更が原因で修正が必要なら、ローカルで直して同じチェックが通ることを確かめてから push し、再び CI を監視する
   - 不安定なテストや CI 側の一時的な問題など、変更と関係のない失敗であれば、そう判断した理由をユーザーに伝える

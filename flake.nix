@@ -37,6 +37,7 @@
             rust-overlay.overlays.default
           ];
         };
+        # When adding formatters, review paths-ignore in .github/workflows/ci.yml.
         treefmt = {
           projectRootFile = "flake.nix";
           programs = {

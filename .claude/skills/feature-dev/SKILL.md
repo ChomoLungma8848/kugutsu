@@ -196,6 +196,9 @@ gh pr checks -R <upstream> <PR番号> --watch
 
 すべてのジョブが終わるまで見届ける。
 
+- **no checks reported と出る**: `gh pr diff -R <upstream> <PR番号> --name-only` の変更ファイルを `.github/workflows/ci.yml` の `paths-ignore` と照らし合わせる
+  - すべてが `paths-ignore` に当たるなら、CI は起動しない。完了とし、下の「すべて green」と同じ項目を報告する。その際、CI が起動しなかったことと理由も書く
+  - 1 つでも当たらないなら、ランの登録待ち。少し待ってから再び監視する
 - **失敗したジョブがある**: `gh run view -R <upstream> <run-id> --log-failed` でログを読み、原因を調べる
   - 変更が原因なら、ローカルで直して手順 7 のチェックを通してから push し、再び監視する
   - 不安定なテストや CI 側の一時的な問題など変更と関係のない失敗なら、そう判断した根拠をユーザーに伝える（再実行は `gh run rerun -R <upstream> <run-id> --failed`）
