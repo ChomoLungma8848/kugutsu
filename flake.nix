@@ -37,7 +37,7 @@
             rust-overlay.overlays.default
           ];
         };
-        # When adding formatters, review paths-ignore in .github/workflows/ci.yml.
+        # treefmt のフォーマッタや checks の対象ファイルを増やしたら、.github/workflows/ci.yml の paths-ignore を見直す
         treefmt = {
           projectRootFile = "flake.nix";
           programs = {

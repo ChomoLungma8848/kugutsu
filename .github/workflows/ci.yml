@@ -1,11 +1,11 @@
 name: CI
 
-# Skip the workflow when every changed file is in paths-ignore: no job reads
-# them (cargo build/test, nix flake check incl. treefmt, nix build).
-# Review this list when the build or tests start reading more files
-# (include_str!, test fixtures) or treefmt gets more formatters.
-# If required status checks are added, skipped runs stay pending forever;
-# switch to per-job filtering with an always-reporting job then.
+# 変更ファイルがすべて paths-ignore に当たるときはワークフローを起動しない。
+# これらのファイルはどのジョブ（cargo のビルド・テスト、treefmt を含む nix flake check、nix build）も読まない。
+# - push と pull_request の 2 つのリストは同じに保つ
+# - ビルドやテストが読むファイル（include_str! やテストデータ）や、treefmt・flake の checks の対象を増やしたら、このリストを見直す
+# - required status checks を導入すると、スキップされた PR のチェックは pending のままになる。
+#   その場合は、ジョブごとに変更を判定し常に結果を報告する方式に切り替える
 on:
   push:
     branches: [main]

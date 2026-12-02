@@ -5,7 +5,7 @@ description: GitHub issue を受け取り、issue の確認 → 影響範囲の�
 
 # feature-dev: issue を実装して PR を出し、CI が green になるまで見届ける
 
-このスキルは issue 1 件を受け取り、PR の CI がすべて green になるまでを担当する。
+このスキルは issue 1 件を受け取り、PR の CI がすべて green になるまで（CI 対象外の PR なら PR を出すまで）を担当する。
 各段階でユーザーに確認を取りに戻る必要はない。止まるのは「止まるとき」の節に書いた場合だけ。
 
 CLAUDE.md の規約（worktree で作業する、`nix develop --command` を付けて cargo を実行する、TDD、Conventional Commits を英語で書く、PR の後は CI を監視する）はこのスキルより優先する。このスキルはそれらを一連の手順にまとめたもの。
@@ -188,7 +188,7 @@ Closes #<issue番号>.   ← 親 issue があれば先頭に "Part of #<親>. Cl
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 ```
 
-## 8. CI を監視し、すべて green なら完了
+## 8. CI を監視し、すべて green（または CI 対象外）なら完了
 
 ```bash
 gh pr checks -R <upstream> <PR番号> --watch
@@ -196,9 +196,9 @@ gh pr checks -R <upstream> <PR番号> --watch
 
 すべてのジョブが終わるまで見届ける。
 
-- **no checks reported と出る**: `gh pr diff -R <upstream> <PR番号> --name-only` の変更ファイルを `.github/workflows/ci.yml` の `paths-ignore` と照らし合わせる
-  - すべてが `paths-ignore` に当たるなら、CI は起動しない。完了とし、下の「すべて green」と同じ項目を報告する。その際、CI が起動しなかったことと理由も書く
-  - 1 つでも当たらないなら、ランの登録待ち。少し待ってから再び監視する
+- **CI 対象外の PR**（`gh pr diff -R <upstream> <PR番号> --name-only` の変更ファイルがすべて、base ブランチの `.github/workflows/ci.yml` の `paths-ignore` に当たる）: CI は起動せず、`gh pr checks` は no checks reported で終わる。完了とし、下の「すべて green」と同じ項目に加えて、CI が起動しなかったことと理由を報告する
+- **CI 対象の PR なのに no checks reported と出る**: ランの登録待ち。少し待ってから再び監視する
+  - 10 分待ってもランが現れなければ、マージコンフリクト（`gh pr view -R <upstream> <PR番号> --json mergeable`）と、ワークフローの承認待ち（`gh run list -R <upstream> --commit <head SHA> --json status,conclusion` に `action_required` がある）を調べる。解消できなければ「止まるとき」に従う
 - **失敗したジョブがある**: `gh run view -R <upstream> <run-id> --log-failed` でログを読み、原因を調べる
   - 変更が原因なら、ローカルで直して手順 7 のチェックを通してから push し、再び監視する
   - 不安定なテストや CI 側の一時的な問題など変更と関係のない失敗なら、そう判断した根拠をユーザーに伝える（再実行は `gh run rerun -R <upstream> <run-id> --failed`）
@@ -219,5 +219,6 @@ PR はマージしない。マージはユーザーが行う。worktree はマ�
 - issue の要求が既存の設計と衝突し、issue の範囲を超えた変更が必要になる
 - レビューが 5 ラウンドを超えても must が 0 にならない（指摘が堂々巡りしている、レビュアー同士の要求が矛盾しているなど）
 - CI の失敗が変更と関係なく、自分では直せない
+- CI 対象の PR なのに 10 分待ってもランが現れず、原因（マージコンフリクト、ワークフローの承認待ちなど）を解消できない
 - `<upstream>` や `<push-owner>` を求めるコマンドが何も出さず、原因を解決できない
 - 手順 7 の PR 作成が、`--head <owner>:<branch>` で organization 所有のフォークを扱えないために失敗した
