@@ -24,13 +24,16 @@
   - 有効にするには、cargo を動かす環境に `RUSTC_WRAPPER=kache` を設定する。`nix develop` は呼び出し元の環境変数を引き継ぐ
     - コマンドごと: `RUSTC_WRAPPER=kache nix develop --command cargo build`
     - Claude Code の Bash ツールと hooks のすべてのコマンドで: セッションを起動したチェックアウトの `.claude/settings.local.json` の `env` に `"RUSTC_WRAPPER": "kache"` を書く
-      - worktree で別に起動したセッションには効かない
-      - cargo は必ず `nix develop --command` 経由で動かすので、kache は PATH にある
+      - `.claude/settings.local.json` は git の管理外で、worktree にはコピーされない。worktree で起動したセッションで使うなら、その worktree の `.claude/settings.local.json` にも書くか、コマンドごとに設定する
+      - cargo は必ず `nix develop --command` 経由で動かすので、kache は PATH にある。ただし kache を devShell に入れる前のコミット（古いブランチ、`git bisect` など）では kache が無く、cargo が kache を実行できずに失敗する。その場合は `RUSTC_WRAPPER= nix develop --command cargo ...` で外す
   - 無効にするには `RUSTC_WRAPPER` を外す（`.claude/settings.local.json` に書いたなら、そのエントリを消してセッションを起動し直す）
-  - シェルの設定ファイルなどで `RUSTC_WRAPPER=kache` を全体に設定しない。kache は devShell の中でしか PATH に無いので、devShell の外のビルドが失敗する。`.envrc` も git で管理しているので書き換えない。`kache init` も使わない（グローバルの Cargo 設定に `build.rustc-wrapper` を書き込み、ログインサービスを入れるので、ほかのプロジェクトにも効いてしまう）
+  - 次はしない
+    - シェルの設定ファイルなどで `RUSTC_WRAPPER=kache` を全体に設定する: kache は devShell の中でしか PATH に無いので、devShell の外のビルドが失敗する
+    - `.envrc` に書く: git で管理しているファイルなので、全員の環境が変わる
+    - `kache init`: グローバルの Cargo 設定に `build.rustc-wrapper` を書き込み、ログインサービスを入れるので、ほかのプロジェクトにも効く
   - ヒットの確認は `nix develop --command kache stats --last-build`、ミスの理由は `nix develop --command kache explain`
-  - 最初にキャッシュを使うコンパイルで常駐の daemon（`kache-engine daemon run`）が起動し、動き続ける。止めるのは `nix develop --command kache daemon stop`。daemon は、キャッシュの上限を超えた分の削除に加え、追跡している `target/` の掃除と共有（古い成果物の削除、同じ成果物をキャッシュと共有する置き換え）も行う
-  - キャッシュは `~/.cache/kache`（macOS は `~/Library/Caches/kache`）。上限の既定はディスクの 5%（最小 5 GiB、最大 100 GiB）で、`KACHE_MAX_SIZE` で変えられる。空にするのは `nix develop --command kache clean --cache --yes`（`--yes` が無いと確認を求めて止まる）
+  - 常駐の daemon（`kache-engine daemon run`）が、最初にキャッシュを使うコンパイルや `kache stats` で起動し、動き続ける。止めるのは `nix develop --command kache daemon stop`。daemon はキャッシュの上限の管理に加え、追跡している `target/` の掃除と共有もする（詳細は https://ninja.kunobi.com/docs/kache/getting-started/configuration ）
+  - キャッシュは `~/.cache/kache`（`XDG_CACHE_HOME` があればその下。macOS は `~/Library/Caches/kache`）。上限の既定はディスクの 5%（最小 5 GiB、最大 100 GiB）で、`KACHE_MAX_SIZE` で変えられる。空にするのは `nix develop --command kache clean --cache --yes`（`--yes` が無いと確認を求めて止まる）
   - `KACHE_CACHE_DIR` で場所を変えるときは、kache のどのコマンド（ビルド、`stats`、`daemon stop`、`clean`）にも同じ値を渡す（違うと別のキャッシュと daemon を見る）。パスは短くする（長いと daemon の Unix ソケットを作れず、遅い動作に落ちる）
 - Claude Code の hooks（`.claude/settings.json`）で次のチェックが自動で走る
   - ファイルを編集すると、`.rs` は rustfmt、`.nix` は `nix fmt` で整形される

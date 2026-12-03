@@ -45,9 +45,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
-      # kache は devShell に入っているが opt-in（RUSTC_WRAPPER を設定しない）であることを確かめる
-      - name: kache is opt-in
-        run: nix develop --command bash -c 'test -z "${RUSTC_WRAPPER-}" && kache --version'
+      # kache が devShell に入っていて、opt-in（devShell が RUSTC_WRAPPER を設定しない）であることと、
+      # CLAUDE.md / README に書いた kache のサブコマンドとフラグがあることを確かめる。
+      # 確かめるのは devShell の環境変数だけ（.cargo/config.toml の rustc-wrapper は見ない）。
+      # opt-in した手元の環境では必ず失敗するので、CLAUDE.md の「CI と同じチェック」には入れない。
+      # 既定で有効にするときは、このステップを消す
+      - name: kache opt-in check
+        run: |
+          nix develop --command bash -c '
+            set -e
+            if [ -n "${RUSTC_WRAPPER-}" ]; then
+              echo "the devShell sets RUSTC_WRAPPER=$RUSTC_WRAPPER, but kache must stay opt-in" >&2
+              exit 1
+            fi
+            kache --version
+            kache stats --last-build --help >/dev/null
+            kache explain --help >/dev/null
+            kache clean --cache --yes --help >/dev/null
+            kache daemon stop --help >/dev/null
+          '
       - name: fmt
         run: nix develop --command cargo fmt --all --check
       - name: clippy
