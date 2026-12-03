@@ -23,11 +23,15 @@
 - devShell にはコンパイラキャッシュ kache が入っているが、既定では使わない（opt-in）。使うと、別の worktree で一度ビルドした crate がキャッシュから取り出され、新しい worktree の初回ビルドが速くなる
   - 有効にするには、cargo を動かす環境に `RUSTC_WRAPPER=kache` を設定する。`nix develop` は呼び出し元の環境変数を引き継ぐ
     - コマンドごと: `RUSTC_WRAPPER=kache nix develop --command cargo build`
-    - Claude Code のすべてのコマンドで: セッションを起動したチェックアウトの `.claude/settings.local.json` の `env` に `"RUSTC_WRAPPER": "kache"` を書く。worktree で別に起動したセッションには効かない。cargo は必ず `nix develop --command` 経由で動かすので、kache は PATH にある
-  - シェルの設定ファイルなどで `RUSTC_WRAPPER=kache` を全体に設定しない。kache は devShell の中でしか PATH に無いので、devShell の外のビルドが失敗する。同じ理由で `kache init` も使わない（グローバルの Cargo 設定に書き込み、ログインサービスを入れる）
+    - Claude Code の Bash ツールと hooks のすべてのコマンドで: セッションを起動したチェックアウトの `.claude/settings.local.json` の `env` に `"RUSTC_WRAPPER": "kache"` を書く
+      - worktree で別に起動したセッションには効かない
+      - cargo は必ず `nix develop --command` 経由で動かすので、kache は PATH にある
+  - 無効にするには `RUSTC_WRAPPER` を外す（`.claude/settings.local.json` に書いたなら、そのエントリを消してセッションを起動し直す）
+  - シェルの設定ファイルなどで `RUSTC_WRAPPER=kache` を全体に設定しない。kache は devShell の中でしか PATH に無いので、devShell の外のビルドが失敗する。`.envrc` も git で管理しているので書き換えない。`kache init` も使わない（グローバルの Cargo 設定に `build.rustc-wrapper` を書き込み、ログインサービスを入れるので、ほかのプロジェクトにも効いてしまう）
   - ヒットの確認は `nix develop --command kache stats --last-build`、ミスの理由は `nix develop --command kache explain`
-  - 最初にキャッシュを使うコンパイルで常駐の daemon（`kache-engine daemon run`）が起動し、動き続ける。止めるのは `nix develop --command kache daemon stop`。daemon は、キャッシュの上限を超えた分の削除に加え、追跡している `target/` の掃除と共有も行う
-  - キャッシュは `~/.cache/kache`（macOS は `~/Library/Caches/kache`）。上限は `KACHE_MAX_SIZE` で変えられ、空にするのは `nix develop --command kache clean --cache`。`KACHE_CACHE_DIR` で場所を変えるときは短いパスにする（長いと daemon の Unix ソケットを作れず、遅い動作に落ちる）
+  - 最初にキャッシュを使うコンパイルで常駐の daemon（`kache-engine daemon run`）が起動し、動き続ける。止めるのは `nix develop --command kache daemon stop`。daemon は、キャッシュの上限を超えた分の削除に加え、追跡している `target/` の掃除と共有（古い成果物の削除、同じ成果物をキャッシュと共有する置き換え）も行う
+  - キャッシュは `~/.cache/kache`（macOS は `~/Library/Caches/kache`）。上限の既定はディスクの 5%（最小 5 GiB、最大 100 GiB）で、`KACHE_MAX_SIZE` で変えられる。空にするのは `nix develop --command kache clean --cache --yes`（`--yes` が無いと確認を求めて止まる）
+  - `KACHE_CACHE_DIR` で場所を変えるときは、kache のどのコマンド（ビルド、`stats`、`daemon stop`、`clean`）にも同じ値を渡す（違うと別のキャッシュと daemon を見る）。パスは短くする（長いと daemon の Unix ソケットを作れず、遅い動作に落ちる）
 - Claude Code の hooks（`.claude/settings.json`）で次のチェックが自動で走る
   - ファイルを編集すると、`.rs` は rustfmt、`.nix` は `nix fmt` で整形される
   - 作業を終えるとき、Rust 関係の変更があれば clippy と test が走る。失敗したら直してから終える

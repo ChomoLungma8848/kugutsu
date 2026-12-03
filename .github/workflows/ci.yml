@@ -45,6 +45,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
+      # kache は devShell に入っているが opt-in（RUSTC_WRAPPER を設定しない）であることを確かめる
+      - name: kache is opt-in
+        run: nix develop --command bash -c 'test -z "${RUSTC_WRAPPER-}" && kache --version'
       - name: fmt
         run: nix develop --command cargo fmt --all --check
       - name: clippy
