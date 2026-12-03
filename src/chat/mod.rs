@@ -94,7 +94,38 @@ pub struct Working {
     pub elapsed: Option<Duration>,
 }
 
-/// 許可の確認や質問のリクエスト（`view:ask`）。
+/// `view:ask` のリクエスト。
+#[derive(Debug, Clone, PartialEq)]
+pub enum AskRequest {
+    /// `questions` の無いリクエスト。option を選ぶとすぐ答える。
+    One(Ask),
+    /// `questions` のリクエスト。question をタブで切り替えて答え、Submit でまとめて答える。
+    /// 1 問以上で、どの question も `tool` と `input` を持たない。
+    Questions(Vec<Ask>),
+}
+
+impl AskRequest {
+    /// リクエストの question（`One` なら 1 つ）。
+    pub fn questions(&self) -> &[Ask] {
+        match self {
+            Self::One(ask) => std::slice::from_ref(ask),
+            Self::Questions(questions) => questions,
+        }
+    }
+
+    /// question をタブで切り替えるリクエスト（`questions`）か。
+    pub fn is_tabbed(&self) -> bool {
+        matches!(self, Self::Questions(_))
+    }
+}
+
+impl From<Ask> for AskRequest {
+    fn from(ask: Ask) -> Self {
+        Self::One(ask)
+    }
+}
+
+/// 許可の確認や質問（`view:ask` のリクエスト、または `questions` の 1 問）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ask {
     pub title: String,
@@ -120,6 +151,14 @@ pub enum AskChoice {
     One(usize),
     /// `multiple` のリクエストでチェックした option。option の順で、空にはならない。
     Many(Vec<usize>),
+}
+
+/// question 1 つへの答え。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskAnswer {
+    pub choice: AskChoice,
+    /// message の option に書いたメッセージ。空白だけなら `None`。
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -193,7 +232,7 @@ pub enum ChatChange {
     Working(Option<Working>),
     Ask {
         ask_id: AskId,
-        ask: Ask,
+        ask: AskRequest,
     },
     CancelAsk(AskId),
     /// 入力欄の補完の候補を置き換える（`view:set_completions`）。空なら消す。
@@ -267,6 +306,8 @@ pub enum ChatEvent {
         choice: AskChoice,
         message: Option<String>,
     },
+    /// `questions` のリクエストへの答え（`view:ask` の callback）。question の順に 1 つずつ。
+    AnswerQuestions { ask: AskId, answers: Vec<AskAnswer> },
     /// ドロップダウンで今と違う option を選んだ（`on_select`）。`dropdown` はドロップダウンの id。
     Select { dropdown: String, value: String },
 }

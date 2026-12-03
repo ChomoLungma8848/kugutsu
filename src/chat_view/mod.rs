@@ -10,21 +10,19 @@ use gpui::{
     SharedString, Subscription, Window, deferred, div, list, prelude::*, px, relative, rgb, svg,
 };
 
-use crate::chat::markdown::Block;
 use crate::chat::transcript::{ListSplice, Transcript};
-use crate::chat::{
-    Ask, AskChoice, AskId, AskOption, Attachment, ChatChange, ChatEvent, Dropdown, Header, ItemId,
-    Trigger,
-};
+use crate::chat::{Attachment, ChatChange, ChatEvent, Dropdown, Header, ItemId, Trigger};
 use crate::composer_view::{CompletionRow, ComposerEvent, ComposerView};
 use crate::config::Config;
 use crate::font::resolve_family;
 use crate::icons::Icon;
 use crate::theme::UiColors;
-use crate::ui::{tagged, with_alpha};
+use crate::ui::tagged;
+use ask::AskState;
 use controls::OpenMenu;
 use working::WorkingIndicator;
 
+mod ask;
 mod controls;
 mod items;
 mod working;
@@ -103,9 +101,9 @@ pub struct ChatView {
     /// リクエストで、メッセージを書いている option（1 始まり）。`multiple` のリクエストでは、
     /// 送った後にメッセージを書いていることを表し、チェックした中で最初の message の option になる。
     message_option: Option<usize>,
-    /// `multiple` のリクエストでチェックした option（1 始まり、昇順）と、そのリクエストの番号。
-    /// 表示中のリクエストと番号が違えば、何もチェックしていないとみなす。
-    checked: Option<(AskId, Vec<usize>)>,
+    /// 表示中のリクエストの、表示中の question・記録した答え・チェック。表示中のリクエストが替わったら
+    /// `reset_ask` で作り直す。
+    ask_state: AskState,
     /// リクエストに答える間、退避しておく本文（答え終えたら入力欄に戻す）。
     draft: String,
     /// 入力欄のチップ。本文を書いているとき（Normal）だけ出し、送ると空にする。
@@ -164,7 +162,7 @@ impl ChatView {
             composer,
             composer_mode: ComposerMode::Normal,
             message_option: None,
-            checked: None,
+            ask_state: AskState::default(),
             draft: String::new(),
             attachments: Vec::new(),
             dropdowns: Vec::new(),
@@ -227,10 +225,10 @@ impl ChatView {
         if let Some(splice) = self.transcript.apply(change, now) {
             self.apply_splice(splice);
         }
-        // 表示中のリクエストが取り消されたら、書きかけのメッセージを捨てる
+        // 表示中のリクエストが替わったら（取り消された・次が出た）、書きかけのメッセージや答えかけを
+        // 捨てる
         if self.transcript.front_ask().map(|(id, _)| id) != shown_ask {
-            self.message_option = None;
-            self.reset_ask_scroll();
+            self.reset_ask();
         }
         self.sync_working(cx);
         // リクエストが出た・消えた・取り消されたことを入力欄に反映する
@@ -243,7 +241,7 @@ impl ChatView {
     pub fn detach(&mut self, cx: &mut Context<Self>) {
         self.transcript.detach();
         self.detached = true;
-        self.message_option = None;
+        self.reset_ask();
         self.working = None;
         // 選んでも届かないので、ドロップダウンも消す
         self.clear_dropdowns();
@@ -365,153 +363,6 @@ impl ChatView {
         }
     }
 
-    /// 表示中のリクエストの `option`（1 始まり）を選ぶ。
-    /// `multiple` のリクエストでは option のチェックを切り替える。
-    fn pick(&mut self, option: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((ask_id, ask)) = self.transcript.front_ask() else {
-            return;
-        };
-        let Some(picked) = option
-            .checked_sub(1)
-            .and_then(|index| ask.options.get(index))
-        else {
-            return;
-        };
-        if ask.multiple {
-            self.toggle_check(ask_id, option, cx);
-        } else if picked.message {
-            // 既にメッセージを書いているなら option を切り替えるだけ（書きかけはそのまま）
-            self.message_option = Some(option);
-            if stacks_options(ask) {
-                self.scroll_to_ask_option(option, window, cx);
-            }
-            self.sync_composer(cx);
-            cx.notify();
-        } else {
-            self.answer(AskChoice::One(option), None, cx);
-        }
-    }
-
-    /// `multiple` のリクエスト `ask` の `option` のチェックを切り替える（昇順を保つ）。
-    /// メッセージを書いている間は変えない（Esc でチェックリストに戻ってから）。
-    fn toggle_check(&mut self, ask: AskId, option: usize, cx: &mut Context<Self>) {
-        if self.message_option.is_some() {
-            return;
-        }
-        let mut checked = self.checked_options().to_vec();
-        match checked.binary_search(&option) {
-            Ok(index) => {
-                checked.remove(index);
-            }
-            Err(index) => checked.insert(index, option),
-        }
-        self.checked = Some((ask, checked));
-        cx.notify();
-    }
-
-    /// 表示中のリクエストが `multiple`（チェックリスト）か。
-    fn shows_checklist(&self) -> bool {
-        self.transcript
-            .front_ask()
-            .is_some_and(|(_, ask)| ask.multiple)
-    }
-
-    /// 表示中の `multiple` のリクエストでチェックしている option（昇順）。答えた・取り消された
-    /// リクエストのチェックは、番号が違うので残っていても使わない。
-    fn checked_options(&self) -> &[usize] {
-        match (&self.checked, self.transcript.front_ask()) {
-            (Some((ask, checked)), Some((shown, _))) if *ask == shown => checked,
-            _ => &[],
-        }
-    }
-
-    /// `multiple` のリクエストを送れるか（答えを待つ間の Enter とカードの送信ボタン）。
-    /// チェックがあり、メッセージを書いていないとき。
-    fn can_confirm(&self) -> bool {
-        self.shows_checklist()
-            && !self.checked_options().is_empty()
-            && self.message_option.is_none()
-    }
-
-    /// `multiple` のリクエストにチェックした option で答える。チェックした中に message の option が
-    /// あれば、先にメッセージを聞く（入力欄の Enter で答える）。
-    fn confirm(&mut self, cx: &mut Context<Self>) {
-        if !self.can_confirm() {
-            return;
-        }
-        let Some((_, ask)) = self.transcript.front_ask() else {
-            return;
-        };
-        let checked = self.checked_options();
-        let message_option = checked
-            .iter()
-            .copied()
-            .find(|&option| ask.options[option - 1].message);
-        match message_option {
-            Some(option) => {
-                self.message_option = Some(option);
-                self.sync_composer(cx);
-                cx.notify();
-            }
-            None => self.answer(AskChoice::Many(checked.to_vec()), None, cx),
-        }
-    }
-
-    fn answer(&mut self, choice: AskChoice, message: Option<String>, cx: &mut Context<Self>) {
-        if let Some(ask) = self.transcript.answer() {
-            cx.emit(ChatEvent::Answer {
-                ask,
-                choice,
-                message,
-            });
-        }
-        self.reset_ask_scroll();
-        self.leave_message(cx);
-        cx.notify();
-    }
-
-    /// メッセージを書いているとき、それを付けて答える option。1 つだけ選ぶリクエストではメッセージを
-    /// 書いている option、`multiple` のリクエストではチェックした option すべて。
-    fn message_choice(&self) -> Option<AskChoice> {
-        let option = self.message_option?;
-        Some(if self.shows_checklist() {
-            AskChoice::Many(self.checked_options().to_vec())
-        } else {
-            AskChoice::One(option)
-        })
-    }
-
-    /// 縦に並べた選択肢の列を、`option`（1 始まり）の枠の上端（label と番号）が見えるまで
-    /// スクロールする。
-    fn scroll_to_ask_option(&self, option: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let index = option - 1;
-        self.ask_scroll.scroll_to_top_of_item(index);
-        // gpui は列の位置を前のフレームの値で合わせる。メッセージ入力に移ると入力欄が伸びて
-        // 列が動くので、動いた後のフレームでもう一度合わせる。次のフレームの callback は
-        // そのフレームを描く前に呼ばれるため、もう 1 フレーム待つ（テストのプラットフォームは
-        // この callback を呼ばないので、テストでは最初のフレームまでを確かめる）
-        cx.on_next_frame(window, move |_, window, cx| {
-            cx.on_next_frame(window, move |this, _, cx| {
-                if this.message_option == Some(option) {
-                    this.ask_scroll.scroll_to_top_of_item(index);
-                    cx.notify();
-                }
-            });
-        });
-    }
-
-    /// 次に出すリクエストの選択肢と body を先頭から見せる。
-    fn reset_ask_scroll(&mut self) {
-        self.ask_scroll = ScrollHandle::new();
-        self.ask_body_scroll = ScrollHandle::new();
-    }
-
-    /// メッセージを書くのをやめ、書きかけを捨てる（本文は `sync_composer` が戻す）。
-    fn leave_message(&mut self, cx: &mut Context<Self>) {
-        self.message_option = None;
-        self.sync_composer(cx);
-    }
-
     /// 送れるか（Enter と送信ボタンで共通）。入力欄が使えて変換中でなく、メッセージを書いているか、
     /// 本文が空白だけでないか、チップがあるとき。変換中は送らない（確定する前に送ると、変換中の文字を
     /// 捨てるか、OS によっては送った後に確定した文字が入力欄に入り直す）。
@@ -533,7 +384,7 @@ impl ChatView {
         let text = self.composer.update(cx, |composer, cx| composer.take(cx));
         match self.message_choice() {
             // リクエストへのメッセージにはチップを付けない（本文と一緒に送るまで残す）
-            Some(choice) => self.answer(choice, (!blank).then_some(text), cx),
+            Some(choice) => self.record(choice, (!blank).then_some(text), cx),
             None => {
                 cx.emit(ChatEvent::Submit {
                     text,
@@ -595,22 +446,7 @@ impl ChatView {
         if !self.composer_enabled() {
             // 入力欄は使えないとき何もせず伝播させるので、ここで止めて文字にしない
             cx.stop_propagation();
-            if keystroke.modifiers.modified() {
-                return;
-            }
-            // `multiple` のリクエストでは、押し続けたときのリピートでチェックを行き来させず、
-            // Enter で次のリクエストにまで答えない
-            if event.is_held && self.shows_checklist() {
-                return;
-            }
-            if keystroke.key == "enter" {
-                self.confirm(cx);
-            } else if let Ok(option) = keystroke.key.parse::<usize>()
-                && option >= 1
-            {
-                // リクエストの option を数字キーで選ぶ
-                self.pick(option, window, cx);
-            }
+            self.ask_key(event, window, cx);
         }
         // 使えるときは止めない（止めると文字が入力欄の入力ハンドラに届かない）
     }
@@ -727,311 +563,6 @@ impl ChatView {
                 .into_any_element()
             })
             .collect()
-    }
-
-    /// `multiple` のリクエストのカードの送信ボタン。送れない間は無効。
-    fn render_ask_submit(
-        &self,
-        prefix: &str,
-        tint: u32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let ui = &self.colors;
-        let enabled = self.can_confirm();
-        let state = if enabled { "enabled" } else { "disabled" };
-        let (background, border, foreground) = if enabled {
-            (tint, tint, ui.raised_background)
-        } else {
-            (
-                ui.raised_background,
-                ui.strong_border,
-                ui.inactive_foreground,
-            )
-        };
-        tagged(
-            div()
-                .id(SharedString::from(format!("{prefix}-submit")))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .h(px(30.0))
-                .px(px(12.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(rgb(border))
-                .bg(rgb(background))
-                .text_color(rgb(foreground))
-                .text_size(px(self.font_size * SMALL))
-                .child("Submit")
-                .child(
-                    div()
-                        .font_family(self.mono.clone())
-                        .opacity(0.7)
-                        .child("Enter"),
-                )
-                .when(enabled, |button| {
-                    button
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.confirm(cx)))
-                }),
-            format!("{prefix}-submit:{state}"),
-        )
-    }
-
-    /// リクエストの選択肢 1 つ分のボタン。1 段目に label と番号（`multiple` のリクエストでは
-    /// 先頭にチェックボックス）、2 段目に説明。
-    fn render_ask_option(
-        &self,
-        prefix: &str,
-        number: usize,
-        option: &AskOption,
-        ask: &Ask,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let ui = &self.colors;
-        let tint = ui.agent_blocked;
-        let is_checked = self.checked_options().contains(&number);
-        let selected = if ask.multiple {
-            is_checked
-        } else {
-            self.message_option == Some(number)
-        };
-        let name = format!("{prefix}-option-{number}");
-        // `multiple` のリクエストでは先頭にチェックボックスを出す
-        let check_box = ask.multiple.then(|| {
-            let state = if is_checked { "checked" } else { "unchecked" };
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(14.0))
-                .rounded(px(3.0))
-                .border_1()
-                .border_color(rgb(if is_checked { tint } else { ui.strong_border }))
-                .when(is_checked, |check_box| {
-                    check_box.bg(rgb(tint)).child(
-                        svg()
-                            .path(Icon::Check.path())
-                            .size(px(10.0))
-                            .text_color(rgb(ui.raised_background)),
-                    )
-                })
-                .child(tagged(div(), format!("{name}:{state}")))
-        });
-        let label = tagged(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .children(check_box)
-                .child(option.label.clone())
-                .child(
-                    div()
-                        .font_family(self.mono.clone())
-                        .text_color(rgb(ui.inactive_foreground))
-                        .child(number.to_string()),
-                ),
-            format!("{name}-label"),
-        );
-        let description = option.description.clone().map(|description| {
-            let color = ui.inactive_foreground;
-            tagged(
-                div()
-                    .text_size(px(self.font_size * SMALLER))
-                    .text_color(rgb(color))
-                    .child(description),
-                // テストで色を確かめるための目印を兼ねる
-                format!("{name}-description:#{color:06x}"),
-            )
-        });
-        let border = if selected { tint } else { ui.strong_border };
-        // チェックリストでメッセージを書いている間は、クリックしても変わらない
-        let clickable = !(ask.multiple && self.message_option.is_some());
-        tagged(
-            div()
-                .id(SharedString::from(name.clone()))
-                .flex()
-                .flex_col()
-                .justify_center()
-                .flex_none()
-                .min_h(px(30.0))
-                .py(px(4.0))
-                .px(px(12.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(rgb(border))
-                .bg(rgb(ui.raised_background))
-                .text_size(px(self.font_size * SMALL))
-                .when(clickable, |option| option.cursor_pointer())
-                .child(label)
-                .children(description)
-                .on_click(cx.listener(move |this, _, window, cx| this.pick(number, window, cx))),
-            name,
-        )
-    }
-
-    /// リクエストの body（解析した Markdown）。高さに上限があり、長ければカードの中で
-    /// スクロールする。低いペインでは縮んで、選択肢と入力欄を押し出さない。
-    fn render_ask_body(&self, prefix: &str, body: &[Block], window: &Window) -> AnyElement {
-        // カードは `Render::render` の中で組み立てるので、window の文字の見た目にはまだ
-        // ルートの文字色が積まれていない。色は明示する
-        let base = items::markdown_base(window.text_style(), self.colors.foreground);
-        let name = format!("{prefix}-body");
-        tagged(
-            div()
-                .id(SharedString::from(name.clone()))
-                .max_h(px(self.font_size * ASK_BODY_MAX_HEIGHT))
-                .overflow_y_scroll()
-                .track_scroll(&self.ask_body_scroll)
-                .child(self.render_markdown(body, base, &name)),
-            name,
-        )
-        .into_any_element()
-    }
-
-    fn render_ask(
-        &self,
-        ask_id: AskId,
-        ask: &Ask,
-        body: &[Block],
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let ui = &self.colors;
-        let tint = ui.agent_blocked;
-        let prefix = format!("chat-ask-{ask_id}");
-        let small = px(self.font_size * SMALL);
-        let stacked = stacks_options(ask);
-        let has_body = !body.is_empty();
-        let body_element = has_body.then(|| self.render_ask_body(&prefix, body, window));
-        let options = ask
-            .options
-            .iter()
-            .enumerate()
-            .map(|(index, option)| self.render_ask_option(&prefix, index + 1, option, ask, cx))
-            .collect::<Vec<_>>();
-        let submit = ask
-            .multiple
-            .then(|| self.render_ask_submit(&prefix, tint, cx));
-        // 送信ボタンは、横並びなら選択肢に続けて置き、縦に並べてスクロールする列なら列の外（下）に
-        // 置いて、スクロールしなくても見えるようにする
-        let (submit_in_row, submit_below) = if stacked {
-            (None, submit)
-        } else {
-            (submit, None)
-        };
-        let options = div()
-            .flex()
-            .gap(px(8.0))
-            .children(options)
-            .children(submit_in_row);
-        // 説明があれば縦に並べて幅いっぱいに折り返す。長くなる列はカードの中でスクロールし、
-        // 低いペインでは縮んで入力欄を押し出さない（スクロールする要素は中身より小さくなれる）
-        let options = if stacked {
-            let name = format!("{prefix}-options");
-            tagged(
-                options
-                    .id(SharedString::from(name.clone()))
-                    .flex_col()
-                    .max_h(px(self.font_size * ASK_OPTIONS_MAX_HEIGHT))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.ask_scroll),
-                name,
-            )
-            .into_any_element()
-        } else {
-            options.flex_wrap().into_any_element()
-        };
-        tagged(
-            div()
-                .flex()
-                .flex_col()
-                // 縦に並べた列や body が縮めるよう、カードも中身より小さくなれるようにする。
-                // どちらも無ければ横並びのボタンは縮められないので縮めない（中身が枠からはみ出さ
-                // ない）。body があれば縮むのは body（縦の列もあれば列も）で、横並びのボタンは、body が
-                // 0 まで縮んでも足りない低いペインでは枠からはみ出す
-                .when(stacked || has_body, |card| card.min_h(px(0.0)))
-                .gap(px(10.0))
-                .mx(px(TRANSCRIPT_PADDING))
-                .mb(px(10.0))
-                .p(px(14.0))
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(rgb(tint))
-                .bg(with_alpha(tint, ASK_TINT))
-                // header はタイトルの行の上に、自分の行で出す（タイトルと幅を取り合わない）。
-                // 長ければカードの幅で 1 行に切り詰める
-                .children(ask.header.as_ref().map(|header| {
-                    div().flex().child(tagged(
-                        self.chip().truncate().child(header.clone()),
-                        format!("{prefix}-header:{header}"),
-                    ))
-                }))
-                .child(tagged(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            svg()
-                                .path(Icon::Alert.path())
-                                .flex_none()
-                                .size(px(16.0))
-                                .text_color(rgb(tint)),
-                        )
-                        // 残りの幅を取って tool を右端に寄せ、長ければ折り返す（文字は折り返さない
-                        // 幅より縮まないので、`min_w(0)` で縮められるようにする）。tool は縮めず、
-                        // 長ければ行の 3 割で切り詰めて、タイトルの幅を残す
-                        .child(tagged(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(ask.title.clone()),
-                            format!("{prefix}-title-text"),
-                        ))
-                        .children(ask.tool.as_ref().map(|tool| {
-                            tagged(
-                                div()
-                                    .flex_none()
-                                    .max_w(relative(0.3))
-                                    .truncate()
-                                    .text_size(small)
-                                    .text_color(rgb(ui.inactive_foreground))
-                                    .child(tool.clone()),
-                                format!("{prefix}-tool:{tool}"),
-                            )
-                        })),
-                    format!("{prefix}-title"),
-                ))
-                .children(ask.input.as_ref().map(|input| {
-                    tagged(
-                        self.prose().code_block(input, self.font_size * SMALL),
-                        format!("{prefix}-input"),
-                    )
-                }))
-                .children(ask.description.clone().map(|description| {
-                    tagged(
-                        div()
-                            .text_size(small)
-                            .text_color(rgb(ui.inactive_foreground))
-                            .child(description),
-                        format!("{prefix}-description"),
-                    )
-                }))
-                .children(body_element)
-                .child(options)
-                .children(submit_below.map(|submit| div().flex().flex_none().child(submit)))
-                .children(
-                    self.message_option
-                        .map(|option| tagged(div(), format!("{prefix}-message:{option}"))),
-                )
-                // テストで色を確かめるための目印
-                .child(tagged(div(), format!("{prefix}-tint:#{tint:06x}"))),
-            prefix.clone(),
-        )
-        .into_any_element()
     }
 
     /// 入力欄の枠と案内の行。`text` は入力欄（案内のプレースホルダは入力欄が出す）。
@@ -1240,13 +771,6 @@ fn mono_family(config: &Config, window: &Window) -> SharedString {
     .into()
 }
 
-/// 選択肢を縦に並べるか（説明のある選択肢が 1 つでもあれば並べる）。
-fn stacks_options(ask: &Ask) -> bool {
-    ask.options
-        .iter()
-        .any(|option| option.description.is_some())
-}
-
 impl Focusable for ChatView {
     /// タブを選ぶと入力欄にフォーカスが入る（IME の入力ハンドラも入力欄のもの）。
     /// ビューのほかの場所をクリックしても、ペインのクリックで入力欄にフォーカスが戻る。
@@ -1261,9 +785,7 @@ impl Render for ChatView {
             .transcript
             .header()
             .map(|header| self.render_header(header, cx));
-        let ask = self.transcript.front_ask().map(|(id, ask)| {
-            self.render_ask(id, ask, self.transcript.front_ask_body(), window, cx)
-        });
+        let ask = self.render_ask(window, cx);
         let transcript = list(
             self.list.clone(),
             cx.processor(|this, index, window, cx| this.render_entry(index, window, cx)),
@@ -1325,8 +847,8 @@ mod tests {
 
     use super::*;
     use crate::chat::{
-        Ask, AskChoice, AskOption, Attachment, ChatItem, DiffItem, Header, ItemId, TodoItem,
-        TodoStatus, ToolCall, ToolStatus, UserMessage, Working,
+        Ask, AskChoice, AskOption, AskRequest, Attachment, ChatItem, DiffItem, Header, ItemId,
+        TodoItem, TodoStatus, ToolCall, ToolStatus, UserMessage, Working,
     };
     use crate::test_support::{is_rendered, selector};
     use gpui::EntityInputHandler;
@@ -1423,14 +945,14 @@ mod tests {
     fn ask_change(ask_id: u64, options: &[(&str, bool)]) -> ChatChange {
         ChatChange::Ask {
             ask_id,
-            ask: ask(options),
+            ask: ask(options).into(),
         }
     }
 
     fn described_ask_change(ask_id: u64, options: &[(&str, bool, Option<&str>)]) -> ChatChange {
         ChatChange::Ask {
             ask_id,
-            ask: described_ask(options),
+            ask: described_ask(options).into(),
         }
     }
 
@@ -1925,7 +1447,14 @@ mod tests {
         cx.simulate_resize(size(px(320.0), px(480.0)));
         let mut ask = ask(&[("Allow", false)]);
         ask.input = Some("cargo test\n".repeat(40));
-        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        apply(
+            &view,
+            cx,
+            ChatChange::Ask {
+                ask_id: 0,
+                ask: ask.into(),
+            },
+        );
         // 説明の無い ask のカードは縮めない（中身が枠からはみ出さない）
         let card = bounds(cx, "chat-ask-0".into());
         let option = bounds(cx, "chat-ask-0-option-1".into());
@@ -2036,7 +1565,7 @@ mod tests {
     fn bodied_ask_change(ask_id: u64, body: &str, options: &[(&str, bool)]) -> ChatChange {
         ChatChange::Ask {
             ask_id,
-            ask: bodied_ask(body, options),
+            ask: bodied_ask(body, options).into(),
         }
     }
 
@@ -2091,11 +1620,11 @@ mod tests {
             cx,
             ChatChange::Ask {
                 ask_id: 1,
-                ask: Ask {
+                ask: AskRequest::One(Ask {
                     input: None,
                     description: None,
                     ..bodied_ask("Only the plan", &[("Approve", false)])
-                },
+                }),
             },
         );
         type_text(cx, "1");
@@ -2147,7 +1676,14 @@ mod tests {
             .map(|ask| (ask.tool.is_some(), ask.input.is_some()))
             .collect();
         for (ask_id, ask) in (0..).zip(asks) {
-            apply(&view, cx, ChatChange::Ask { ask_id, ask });
+            apply(
+                &view,
+                cx,
+                ChatChange::Ask {
+                    ask_id,
+                    ask: ask.into(),
+                },
+            );
         }
         for (id, (has_tool, has_input)) in (0..).zip(expected) {
             if id > 0 {
@@ -2209,7 +1745,14 @@ mod tests {
             question("Auth?", None),
         ];
         for (ask_id, ask) in (0..).zip(asks) {
-            apply(&view, cx, ChatChange::Ask { ask_id, ask });
+            apply(
+                &view,
+                cx,
+                ChatChange::Ask {
+                    ask_id,
+                    ask: ask.into(),
+                },
+            );
         }
         // header はタイトルの行の上に、行の左端にそろえてチップで描く
         let header = bounds(cx, "chat-ask-0-header:Auth method".into());
@@ -2267,7 +1810,14 @@ mod tests {
         cx.simulate_resize(size(px(320.0), px(480.0)));
         let mut ask = bodied_ask("", &[("Allow", false)]);
         ask.input = Some("cargo test\n".repeat(40));
-        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        apply(
+            &view,
+            cx,
+            ChatChange::Ask {
+                ask_id: 0,
+                ask: ask.into(),
+            },
+        );
         // body の無いカードと同じく縮めない
         let card = bounds(cx, "chat-ask-0".into());
         let option = bounds(cx, "chat-ask-0-option-1".into());
@@ -2315,7 +1865,14 @@ mod tests {
             &[("Allow", false), ("Deny", false)],
         );
         ask.input = Some("cargo test\n".repeat(4));
-        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        apply(
+            &view,
+            cx,
+            ChatChange::Ask {
+                ask_id: 0,
+                ask: ask.into(),
+            },
+        );
         // 低いペインでは body が縮み、横並びのボタンと入力欄は押し出されない
         let body = bounds(cx, "chat-ask-0-body".into());
         let limit = body_limit();
@@ -2350,7 +1907,14 @@ mod tests {
             body: Some(long_body(30)),
             ..described_ask(&options)
         };
-        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        apply(
+            &view,
+            cx,
+            ChatChange::Ask {
+                ask_id: 0,
+                ask: ask.into(),
+            },
+        );
         assert_composer_inside(cx);
         // body と選択肢の列はどちらも縮んで見えたまま
         let body = bounds(cx, "chat-ask-0-body".into());
@@ -2376,7 +1940,14 @@ mod tests {
             multiple: true,
             ..bodied_ask(&long_body(30), &[("A", false), ("B", false)])
         };
-        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        apply(
+            &view,
+            cx,
+            ChatChange::Ask {
+                ask_id: 0,
+                ask: ask.into(),
+            },
+        );
         assert_composer_inside(cx);
         click(cx, "chat-ask-0-option-1".into());
         let card = bounds(cx, "chat-ask-0".into());
@@ -2478,7 +2049,14 @@ mod tests {
         // ボタンは枠からはみ出し得る）。キーでは答えられる
         let mut ask = bodied_ask(&long_body(30), &[("Allow", false), ("Deny", false)]);
         ask.input = Some("cargo test\n".repeat(40));
-        apply(&view, cx, ChatChange::Ask { ask_id: 0, ask });
+        apply(
+            &view,
+            cx,
+            ChatChange::Ask {
+                ask_id: 0,
+                ask: ask.into(),
+            },
+        );
         assert_eq!(bounds(cx, "chat-ask-0-body".into()).size.height, px(0.0));
         assert_composer_inside(cx);
         type_text(cx, "2");
@@ -2605,11 +2183,20 @@ mod tests {
     fn multiple_ask_change(ask_id: u64, options: &[(&str, bool)]) -> ChatChange {
         ChatChange::Ask {
             ask_id,
-            ask: Ask {
+            ask: AskRequest::One(Ask {
                 multiple: true,
                 ..ask(options)
-            },
+            }),
         }
+    }
+
+    /// 押し続けたときの OS のリピートで届くキー。
+    fn held(cx: &mut VisualTestContext, key: &str) {
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+            is_held: true,
+        });
+        cx.run_until_parked();
     }
 
     fn answer_many(ask: u64, options: &[usize], message: Option<&str>) -> ChatEvent {
@@ -2647,15 +2234,6 @@ mod tests {
             format!("chat-ask-{ask}-submit:{state}")
         }
 
-        /// 押し続けたときの OS のリピートで届くキー。
-        fn held(cx: &mut VisualTestContext, key: &str) {
-            cx.simulate_event(gpui::KeyDownEvent {
-                keystroke: gpui::Keystroke::parse(key).unwrap(),
-                is_held: true,
-            });
-            cx.run_until_parked();
-        }
-
         const ABC: [(&str, bool); 3] = [("A", false), ("B", false), ("C", false)];
         const NONE: [usize; 0] = [];
 
@@ -2669,6 +2247,8 @@ mod tests {
                 ask_change(1, &[("Allow", false), ("Deny", false)]),
             );
             assert!(rendered(cx, "chat-ask-0".into()));
+            // questions の無いリクエストの確定ボタンは Submit
+            assert!(rendered(cx, "chat-ask-0-submit-label:Submit".into()));
             assert!(rendered(cx, "chat-composer-disabled".into()));
             assert_eq!(
                 placeholder(&view, cx),
@@ -2784,10 +2364,10 @@ mod tests {
                 cx,
                 ChatChange::Ask {
                     ask_id: 0,
-                    ask: Ask {
+                    ask: AskRequest::One(Ask {
                         multiple: true,
                         ..described_ask(&options)
-                    },
+                    }),
                 },
             );
             // 縦に並べた列でもチェックボックスを出し、数字キーで切り替える
@@ -4587,6 +4167,66 @@ mod tests {
         }
 
         #[gpui::test]
+        fn question_keys_come_before_dropdown_keys(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_with_keyed_dropdowns(cx);
+            let questions = |ask_id| ChatChange::Ask {
+                ask_id,
+                ask: AskRequest::Questions(vec![
+                    ask(&[("A", false), ("Tell", true)]),
+                    ask(&[("A", false)]),
+                ]),
+            };
+            let current = |cx: &mut VisualTestContext, number: usize| {
+                rendered(cx, format!("chat-ask-0-tab-{number}:current"))
+            };
+            apply(&view, cx, questions(0));
+            // 答えを待つ間、shift-tab は cycle_key のドロップダウンより先に question を戻す
+            type_text(cx, "right");
+            assert!(current(cx, 2));
+            type_text(cx, "shift-tab");
+            assert!(current(cx, 1));
+            assert!(events.borrow().is_empty());
+            // 重ならないキーのドロップダウンは効く
+            type_text(cx, "alt-m down enter");
+            assert_eq!(*events.borrow(), [select("mode", "plan")]);
+            // メニューが開いている間、Tab と → はメニューを閉じるだけ
+            type_text(cx, "alt-m tab");
+            assert!(!rendered(cx, menu("mode")));
+            type_text(cx, "alt-m right");
+            assert!(!rendered(cx, menu("mode")));
+            assert!(current(cx, 1));
+            // メッセージを書いている間は、今までどおりドロップダウンのキーが先に効く
+            type_text(cx, "2 shift-tab");
+            assert_eq!(events.borrow()[1..], [select("mode", "auto")]);
+            assert!(current(cx, 1));
+            assert!(rendered(cx, "chat-ask-0-message:2".into()));
+            // key に tab を割り当てたドロップダウンも、答えを待つ間は開かない
+            type_text(cx, "escape");
+            let mut dropdowns = keyed_mode_and_model();
+            dropdowns[1].key = Some("tab".into());
+            set_dropdowns(&view, cx, dropdowns);
+            type_text(cx, "tab");
+            assert!(!rendered(cx, menu("model")));
+            assert!(current(cx, 2));
+            // 答え終えた後と、questions の無いリクエストでは、また shift-tab が cycle_key として効く
+            type_text(cx, "1 1 enter");
+            assert!(matches!(
+                events.borrow()[2],
+                ChatEvent::AnswerQuestions { ask: 0, .. }
+            ));
+            type_text(cx, "shift-tab");
+            // set_dropdowns で選択は default に戻っている
+            assert_eq!(events.borrow()[3..], [select("mode", "plan")]);
+            apply(
+                &view,
+                cx,
+                ask_change(1, &[("Allow", false), ("Deny", false)]),
+            );
+            type_text(cx, "shift-tab");
+            assert_eq!(events.borrow()[4..], [select("mode", "auto")]);
+        }
+
+        #[gpui::test]
         fn dropdown_keys_are_ignored_while_composing(cx: &mut TestAppContext) {
             let (view, events, cx) = open_with_keyed_dropdowns(cx);
             set_preedit(&view, cx, "に");
@@ -4745,6 +4385,737 @@ mod tests {
             assert_eq!(*events.borrow(), [submit("hi")]);
             type_text(cx, "secondary-z");
             assert_eq!(composer(&view, cx), "");
+        }
+    }
+
+    /// `view:ask` の `questions` のリクエスト（question をタブで切り替える）。
+    mod question_asks {
+        use super::*;
+        use crate::chat::AskAnswer;
+        use crate::chat_view::ask::CardClick;
+
+        /// 選択肢は (label, message)。
+        fn question(header: Option<&str>, options: &[(&str, bool)]) -> Ask {
+            Ask {
+                title: "Pick one".into(),
+                header: header.map(Into::into),
+                tool: None,
+                input: None,
+                description: None,
+                body: None,
+                multiple: false,
+                options: options
+                    .iter()
+                    .map(|&(label, message)| AskOption {
+                        label: label.into(),
+                        message,
+                        description: None,
+                    })
+                    .collect(),
+            }
+        }
+
+        fn checklist(header: Option<&str>, options: &[(&str, bool)]) -> Ask {
+            Ask {
+                multiple: true,
+                ..question(header, options)
+            }
+        }
+
+        fn questions_change(ask_id: u64, questions: Vec<Ask>) -> ChatChange {
+            ChatChange::Ask {
+                ask_id,
+                ask: AskRequest::Questions(questions),
+            }
+        }
+
+        /// 色（header あり）、果物（header 無し、2 番目は message）、大きさ（チェックリスト）。
+        fn three() -> Vec<Ask> {
+            vec![
+                question(Some("Color"), &[("Red", false), ("Blue", false)]),
+                question(None, &[("Apple", false), ("Other", true)]),
+                checklist(Some("Size"), &[("S", false), ("M", false), ("L", true)]),
+            ]
+        }
+
+        /// message の無い 1 つ選ぶ question を `count` 個。
+        fn plain(count: usize) -> Vec<Ask> {
+            (0..count)
+                .map(|_| question(None, &[("A", false), ("B", false)]))
+                .collect()
+        }
+
+        const STATES: [&str; 4] = ["current", "current-answered", "answered", "unanswered"];
+
+        fn tab(ask: u64, number: usize, state: &str) -> String {
+            format!("chat-ask-{ask}-tab-{number}:{state}")
+        }
+
+        /// ask `ask` の 1 から `count` までのタブの状態。どれか 1 つだけが描かれる。
+        fn tab_states(cx: &mut VisualTestContext, ask: u64, count: usize) -> Vec<&'static str> {
+            (1..=count)
+                .map(|number| {
+                    let states: Vec<_> = STATES
+                        .into_iter()
+                        .filter(|state| rendered(cx, tab(ask, number, state)))
+                        .collect();
+                    assert_eq!(states.len(), 1, "tab {number}: {states:?}");
+                    states[0]
+                })
+                .collect()
+        }
+
+        /// Submit タブを表示しているか（`current` と `other` のどちらか一方だけが描かれる）。
+        fn on_submit_tab(cx: &mut VisualTestContext, ask: u64) -> bool {
+            let current = rendered(cx, format!("chat-ask-{ask}-tab-submit:current"));
+            assert_ne!(
+                current,
+                rendered(cx, format!("chat-ask-{ask}-tab-submit:other"))
+            );
+            current
+        }
+
+        fn one(option: usize, message: Option<&str>) -> AskAnswer {
+            AskAnswer {
+                choice: AskChoice::One(option),
+                message: message.map(Into::into),
+            }
+        }
+
+        fn many(options: &[usize], message: Option<&str>) -> AskAnswer {
+            AskAnswer {
+                choice: AskChoice::Many(options.to_vec()),
+                message: message.map(Into::into),
+            }
+        }
+
+        fn answers(ask: u64, answers: Vec<AskAnswer>) -> ChatEvent {
+            ChatEvent::AnswerQuestions { ask, answers }
+        }
+
+        #[gpui::test]
+        fn question_tabs_are_drawn_with_headers_or_numbers(cx: &mut TestAppContext) {
+            let (view, _events, cx) = open_chat(cx);
+            apply(&view, cx, questions_change(0, three()));
+            apply(&view, cx, ask_change(1, &[("Allow", false)]));
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["current", "unanswered", "unanswered"]
+            );
+            assert!(!on_submit_tab(cx, 0));
+            // header が無ければ番号
+            for (number, label) in [(1, "Color"), (2, "2"), (3, "Size")] {
+                assert!(
+                    rendered(cx, format!("chat-ask-0-tab-{number}-label:{label}")),
+                    "{label}"
+                );
+            }
+            assert!(rendered(cx, "chat-ask-0-tab-submit-label:Submit".into()));
+            // 表示中の question だけを描く。header はタブに出すのでチップにしない
+            assert!(rendered(cx, "chat-ask-0-option-2".into()));
+            assert!(!rendered(cx, "chat-ask-0-option-3".into()));
+            assert!(!rendered(cx, "chat-ask-0-header:Color".into()));
+            assert_composer_matches(&view, cx);
+            // questions の無いリクエストにはタブが無い
+            apply(&view, cx, ChatChange::CancelAsk(0));
+            assert!(rendered(cx, "chat-ask-1".into()));
+            assert!(!rendered(cx, tab(1, 1, "current")));
+            assert!(!rendered(cx, "chat-ask-1-tab-submit:current".into()));
+            assert!(!rendered(cx, "chat-ask-1-tab-submit:other".into()));
+            // 1 問だけでもタブと Submit を出す
+            apply(&view, cx, ChatChange::CancelAsk(1));
+            apply(&view, cx, questions_change(2, plain(1)));
+            assert_eq!(tab_states(cx, 2, 1), ["current"]);
+            assert!(!on_submit_tab(cx, 2));
+        }
+
+        #[gpui::test]
+        fn many_long_tabs_stay_inside_the_card(cx: &mut TestAppContext) {
+            let (view, _events, cx) = open_chat(cx);
+            cx.simulate_resize(size(px(480.0), px(900.0)));
+            let long = "A very long header for this question ".repeat(3);
+            let questions = (0..10)
+                .map(|_| question(Some(&long), &[("A", false)]))
+                .collect();
+            apply(&view, cx, questions_change(0, questions));
+            let card = bounds(cx, "chat-ask-0".into());
+            let states = tab_states(cx, 0, 10);
+            for (number, state) in (1..).zip(states) {
+                let tab = bounds(cx, tab(0, number, state));
+                assert!(
+                    tab.left() >= card.left() && tab.right() <= card.right(),
+                    "{number}: {tab:?} {card:?}"
+                );
+            }
+            let submit = bounds(cx, "chat-ask-0-tab-submit:other".into());
+            assert!(submit.right() <= card.right(), "{submit:?} {card:?}");
+            // カードは入力欄を押し出さない
+            let composer = bounds(cx, "chat-composer-disabled".into());
+            let root = bounds(cx, "chat-view".into());
+            assert!(composer.bottom() <= root.bottom(), "{composer:?} {root:?}");
+        }
+
+        #[gpui::test]
+        fn picking_an_option_records_it_and_moves_to_the_next_unanswered_question(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, events, cx) = open_chat(cx);
+            apply(&view, cx, questions_change(0, three()));
+            // 数字キーで選ぶと記録して次へ
+            type_text(cx, "2");
+            assert_eq!(tab_states(cx, 0, 3), ["answered", "current", "unanswered"]);
+            // クリックでも同じ
+            click(cx, "chat-ask-0-option-1".into());
+            assert_eq!(tab_states(cx, 0, 3), ["answered", "answered", "current"]);
+            // 戻ると記録した option に印が付く
+            click(cx, tab(0, 1, "answered"));
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["current-answered", "answered", "unanswered"]
+            );
+            assert!(rendered(cx, "chat-ask-0-option-2:recorded".into()));
+            assert!(!rendered(cx, "chat-ask-0-option-1:recorded".into()));
+            // 選び直すと、答え済みの 2 を飛ばして未回答の 3 へ
+            type_text(cx, "1");
+            assert_eq!(tab_states(cx, 0, 3), ["answered", "answered", "current"]);
+            assert!(events.borrow().is_empty());
+
+            // 次の未回答は今の次から探し、末尾まで無ければ先頭に戻って探す
+            apply(&view, cx, ChatChange::CancelAsk(0));
+            apply(&view, cx, questions_change(1, plain(3)));
+            type_text(cx, "right 1");
+            assert_eq!(tab_states(cx, 1, 3), ["unanswered", "answered", "current"]);
+            type_text(cx, "1");
+            assert_eq!(tab_states(cx, 1, 3), ["current", "answered", "answered"]);
+            // 全部答えると Submit タブへ移り、まだ答えない
+            type_text(cx, "2");
+            assert_eq!(tab_states(cx, 1, 3), ["answered", "answered", "answered"]);
+            assert!(on_submit_tab(cx, 1));
+            assert!(events.borrow().is_empty());
+
+            // 1 問だけでも、選ぶとすぐには答えず Submit タブへ移る
+            apply(&view, cx, ChatChange::CancelAsk(1));
+            apply(&view, cx, questions_change(2, plain(1)));
+            type_text(cx, "2");
+            assert!(on_submit_tab(cx, 2));
+            assert!(events.borrow().is_empty());
+            assert_composer_matches(&view, cx);
+        }
+
+        #[gpui::test]
+        fn arrow_and_tab_keys_switch_questions(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            apply(&view, cx, questions_change(0, three()));
+            type_text(cx, "right");
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["unanswered", "current", "unanswered"]
+            );
+            type_text(cx, "tab");
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["unanswered", "unanswered", "current"]
+            );
+            type_text(cx, "tab");
+            assert!(on_submit_tab(cx, 0));
+            // 端で止まり、回り込まない
+            type_text(cx, "tab right");
+            assert!(on_submit_tab(cx, 0));
+            type_text(cx, "shift-tab");
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["unanswered", "unanswered", "current"]
+            );
+            type_text(cx, "left left left");
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["current", "unanswered", "unanswered"]
+            );
+            // ほかの修飾キー付きでは動かない
+            type_text(cx, "alt-right ctrl-tab shift-right");
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["current", "unanswered", "unanswered"]
+            );
+            // 押し続けても動き、端で止まる
+            for _ in 0..5 {
+                held(cx, "right");
+            }
+            assert!(on_submit_tab(cx, 0));
+            type_text(cx, "left left");
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["unanswered", "current", "unanswered"]
+            );
+            // メッセージを書いている間、←→・Tab・Shift-Tab は入力欄のもの
+            type_text(cx, "2 a b left x");
+            view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "axb"));
+            type_text(cx, "right tab shift-tab");
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["unanswered", "current", "unanswered"]
+            );
+            assert!(rendered(cx, "chat-ask-0-message:2".into()));
+            // Esc で option 選びに戻ると、また question を切り替えられる
+            type_text(cx, "escape");
+            assert_composer_matches(&view, cx);
+            type_text(cx, "right");
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["unanswered", "unanswered", "current"]
+            );
+            assert!(events.borrow().is_empty());
+        }
+
+        #[gpui::test]
+        fn clicking_a_tab_switches_questions(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            apply(&view, cx, questions_change(0, three()));
+            click(cx, tab(0, 3, "unanswered"));
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["unanswered", "unanswered", "current"]
+            );
+            click(cx, "chat-ask-0-tab-submit:other".into());
+            assert!(on_submit_tab(cx, 0));
+            // メッセージを書いている間のクリックは、書きかけを捨てて移る
+            click(cx, tab(0, 2, "unanswered"));
+            type_text(cx, "2 h i");
+            assert!(rendered(cx, "chat-composer-message".into()));
+            // 表示中のタブのクリックでは、書きかけは残る
+            click(cx, tab(0, 2, "current"));
+            assert!(rendered(cx, "chat-ask-0-message:2".into()));
+            view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), "hi"));
+            click(cx, tab(0, 1, "unanswered"));
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["current", "unanswered", "unanswered"]
+            );
+            assert!(!rendered(cx, "chat-ask-0-message:2".into()));
+            assert!(rendered(cx, "chat-composer-disabled".into()));
+            view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
+            assert_composer_matches(&view, cx);
+            assert!(events.borrow().is_empty());
+        }
+
+        #[gpui::test]
+        fn switching_questions_shows_options_from_the_top(cx: &mut TestAppContext) {
+            let (view, _events, cx) = open_chat(cx);
+            cx.simulate_resize(size(px(320.0), px(480.0)));
+            let long = "a long description ".repeat(20);
+            let options: Vec<_> = (0..9)
+                .map(|_| AskOption {
+                    label: "x".into(),
+                    message: false,
+                    description: Some(long.clone()),
+                })
+                .collect();
+            let tall = Ask {
+                options,
+                ..question(None, &[])
+            };
+            apply(&view, cx, questions_change(0, vec![tall.clone(), tall]));
+            scroll_at(cx, "chat-ask-0-options".into(), -10000.0);
+            let first = bounds(cx, "chat-ask-0-option-1".into());
+            assert!(first.top() < bounds(cx, "chat-ask-0-options".into()).top());
+            type_text(cx, "right");
+            let first = bounds(cx, "chat-ask-0-option-1".into());
+            let list = bounds(cx, "chat-ask-0-options".into());
+            assert_eq!(first.top(), list.top());
+        }
+
+        #[gpui::test]
+        fn each_question_draws_its_own_body(cx: &mut TestAppContext) {
+            let (view, _events, cx) = open_chat(cx);
+            let with_body = |paragraphs: usize| Ask {
+                body: Some(long_body(paragraphs)),
+                ..question(None, &[("A", false)])
+            };
+            apply(
+                &view,
+                cx,
+                questions_change(
+                    0,
+                    vec![with_body(1), question(None, &[("A", false)]), with_body(4)],
+                ),
+            );
+            let first = bounds(cx, "chat-ask-0-body".into()).size.height;
+            type_text(cx, "right");
+            assert!(!rendered(cx, "chat-ask-0-body".into()));
+            type_text(cx, "right");
+            let third = bounds(cx, "chat-ask-0-body".into()).size.height;
+            assert!(third > first, "{first:?} {third:?}");
+            // Submit タブには body を描かない
+            type_text(cx, "right");
+            assert!(!rendered(cx, "chat-ask-0-body".into()));
+        }
+
+        #[gpui::test]
+        fn switching_questions_shows_bodies_from_the_top(cx: &mut TestAppContext) {
+            let (view, _events, cx) = open_chat(cx);
+            cx.simulate_resize(size(px(320.0), px(440.0)));
+            let tall = Ask {
+                body: Some(format!("```\ntop\n```\n\n{}", long_body(30))),
+                ..question(None, &[("A", false)])
+            };
+            apply(&view, cx, questions_change(0, vec![tall.clone(), tall]));
+            scroll_at(cx, "chat-ask-0-body".into(), -10000.0);
+            assert!(!body_at_top(cx, 0));
+            type_text(cx, "right");
+            assert!(body_at_top(cx, 0));
+        }
+
+        #[gpui::test]
+        fn a_long_summary_scrolls_inside_the_card(cx: &mut TestAppContext) {
+            let (view, _events, cx) = open_chat(cx);
+            cx.simulate_resize(size(px(320.0), px(440.0)));
+            apply(&view, cx, questions_change(0, plain(20)));
+            click(cx, "chat-ask-0-tab-submit:other".into());
+            let limit = px(Config::default().font_size * ASK_BODY_MAX_HEIGHT);
+            let list = bounds(cx, "chat-ask-0-summary".into());
+            assert!(list.size.height <= limit, "{list:?}");
+            assert!(bounds(cx, summary(0, 20, "Not answered")).bottom() > list.bottom());
+            // 送信ボタンと入力欄はカードとビューの中に残る
+            let card = bounds(cx, "chat-ask-0".into());
+            let button = bounds(cx, finish(0, false));
+            assert!(button.bottom() <= card.bottom(), "{button:?} {card:?}");
+            assert_composer_inside(cx);
+            // 一覧はスクロールでき、Submit タブに入り直すと先頭から見せる
+            scroll_at(cx, "chat-ask-0-summary".into(), -10000.0);
+            let last = bounds(cx, summary(0, 20, "Not answered"));
+            assert!(
+                last.bottom() <= list.bottom() + px(0.5),
+                "{last:?} {list:?}"
+            );
+            type_text(cx, "left right");
+            let first = bounds(cx, summary(0, 1, "Not answered"));
+            assert_eq!(first.top(), bounds(cx, "chat-ask-0-summary".into()).top());
+        }
+
+        #[gpui::test]
+        fn stale_clicks_are_ignored(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            let send = |cx: &mut VisualTestContext, ask_id, click: CardClick| {
+                view.update_in(cx, |view, window, cx| {
+                    view.click_card(ask_id, 1, click, window, cx)
+                });
+                cx.run_until_parked();
+            };
+            // 描いた後に表示中のリクエストが替わってから、前のリクエストのクリックが届いた
+            apply(&view, cx, questions_change(0, plain(1)));
+            apply(
+                &view,
+                cx,
+                questions_change(1, vec![checklist(None, &[("A", false)])]),
+            );
+            type_text(cx, "1");
+            apply(&view, cx, ChatChange::CancelAsk(0));
+            type_text(cx, "1");
+            for stale in [
+                CardClick::Option(1),
+                CardClick::Confirm,
+                CardClick::Tab(1),
+                CardClick::Finish,
+            ] {
+                send(cx, 0, stale);
+            }
+            assert_eq!(tab_states(cx, 1, 1), ["current"]);
+            assert!(rendered(cx, "chat-ask-1-option-1:checked".into()));
+            // 表示中のリクエストのクリックは効く
+            send(cx, 1, CardClick::Confirm);
+            assert!(on_submit_tab(cx, 1));
+            send(cx, 0, CardClick::Finish);
+            assert!(events.borrow().is_empty());
+            send(cx, 1, CardClick::Finish);
+            assert_eq!(*events.borrow(), [answers(1, vec![many(&[1], None)])]);
+            // questions の無いリクエストでは、タブのクリックが届いても question は動かず、答えられるまま
+            apply(&view, cx, ask_change(2, &[("Allow", false)]));
+            send(cx, 2, CardClick::Tab(1));
+            type_text(cx, "1");
+            assert_eq!(events.borrow()[1], answer(2, 1, None));
+        }
+
+        #[gpui::test]
+        fn detaching_drops_a_question_request(cx: &mut TestAppContext) {
+            let (view, _events, cx) = open_chat(cx);
+            apply(&view, cx, questions_change(0, three()));
+            type_text(cx, "right 2 h i");
+            view.update(cx, |view, cx| view.detach(cx));
+            cx.run_until_parked();
+            assert!(!rendered(cx, "chat-ask-0".into()));
+            assert!(rendered(cx, "chat-composer-detached".into()));
+            assert_composer_matches(&view, cx);
+        }
+        fn summary(ask: u64, number: usize, text: &str) -> String {
+            format!("chat-ask-{ask}-summary-{number}:{text}")
+        }
+
+        fn finish(ask: u64, enabled: bool) -> String {
+            let state = if enabled { "enabled" } else { "disabled" };
+            format!("chat-ask-{ask}-finish:{state}")
+        }
+
+        #[gpui::test]
+        fn message_options_in_questions_record_the_message(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            apply(&view, cx, questions_change(0, three()));
+            type_text(cx, "right 2");
+            assert!(rendered(cx, "chat-composer-message".into()));
+            assert_composer_matches(&view, cx);
+            // Esc で option 選びに戻り、書きかけは捨てる
+            type_text(cx, "x escape");
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["unanswered", "current", "unanswered"]
+            );
+            assert_composer_matches(&view, cx);
+            // Enter でメッセージごと記録して次へ
+            type_text(cx, "2 w h y enter");
+            assert_eq!(tab_states(cx, 0, 3), ["unanswered", "answered", "current"]);
+            assert_composer_matches(&view, cx);
+            view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
+            // 答え済みで message の option を選び直し、Esc で抜けると前の記録のまま
+            type_text(cx, "left");
+            assert!(rendered(cx, "chat-ask-0-option-2:recorded".into()));
+            type_text(cx, "2");
+            assert!(rendered(cx, "chat-ask-0-message:2".into()));
+            assert!(!rendered(cx, "chat-ask-0-option-2:recorded".into()));
+            type_text(cx, "n o escape");
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["unanswered", "current-answered", "unanswered"]
+            );
+            click(cx, "chat-ask-0-tab-submit:other".into());
+            assert!(rendered(cx, summary(0, 2, "Other — why")));
+            // 空白だけのメッセージは nil
+            apply(&view, cx, ChatChange::CancelAsk(0));
+            apply(
+                &view,
+                cx,
+                questions_change(1, vec![question(None, &[("Tell", true)])]),
+            );
+            type_text(cx, "1 space space enter");
+            assert!(on_submit_tab(cx, 1));
+            assert!(rendered(cx, summary(1, 1, "Tell")));
+            type_text(cx, "enter");
+            assert_eq!(*events.borrow(), [answers(1, vec![one(1, None)])]);
+        }
+
+        #[gpui::test]
+        fn checklists_in_questions_record_on_next(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            apply(&view, cx, questions_change(0, three()));
+            click(cx, tab(0, 3, "unanswered"));
+            // 確定ボタンは Next
+            assert!(rendered(cx, "chat-ask-0-submit-label:Next".into()));
+            assert!(rendered(cx, "chat-ask-0-submit:disabled".into()));
+            type_text(cx, "1 2");
+            // 確定していないチェックは、タブを移っても残る
+            type_text(cx, "left right");
+            assert!(rendered(cx, "chat-ask-0-option-1:checked".into()));
+            assert!(rendered(cx, "chat-ask-0-option-2:checked".into()));
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["unanswered", "unanswered", "current"]
+            );
+            // Enter で記録し、先頭に戻って未回答の question へ
+            type_text(cx, "enter");
+            assert_eq!(tab_states(cx, 0, 3), ["current", "unanswered", "answered"]);
+            // 戻ってチェックを変えると、記録は消える
+            click(cx, tab(0, 3, "answered"));
+            assert!(rendered(cx, "chat-ask-0-option-1:checked".into()));
+            type_text(cx, "2");
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["unanswered", "unanswered", "current"]
+            );
+            // message の option をチェックしていれば、メッセージを聞いてから記録する
+            type_text(cx, "3 enter");
+            assert!(rendered(cx, "chat-ask-0-message:3".into()));
+            assert_composer_matches(&view, cx);
+            type_text(cx, "b i g enter");
+            assert_eq!(tab_states(cx, 0, 3), ["current", "unanswered", "answered"]);
+            // ボタンのクリックでも記録する
+            apply(&view, cx, ChatChange::CancelAsk(0));
+            apply(&view, cx, questions_change(1, three()));
+            click(cx, tab(1, 3, "unanswered"));
+            type_text(cx, "2");
+            click(cx, "chat-ask-1-submit:enabled".into());
+            assert_eq!(tab_states(cx, 1, 3), ["current", "unanswered", "answered"]);
+            click(cx, "chat-ask-1-tab-submit:other".into());
+            assert!(rendered(cx, summary(1, 3, "M")));
+            assert!(events.borrow().is_empty());
+        }
+
+        #[gpui::test]
+        fn submit_answers_all_questions_once(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            apply(&view, cx, questions_change(0, three()));
+            apply(&view, cx, questions_change(1, three()));
+            click(cx, "chat-ask-0-tab-submit:other".into());
+            // 未回答があると送れない
+            for number in 1..=3 {
+                assert!(rendered(cx, summary(0, number, "Not answered")));
+            }
+            assert!(rendered(cx, finish(0, false)));
+            type_text(cx, "enter 1");
+            click(cx, finish(0, false));
+            assert!(events.borrow().is_empty());
+            assert!(on_submit_tab(cx, 0));
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["unanswered", "unanswered", "unanswered"]
+            );
+            // 全部答える
+            click(cx, tab(0, 1, "unanswered"));
+            type_text(cx, "2 1 1 3 enter m i n e enter");
+            assert!(on_submit_tab(cx, 0));
+            assert!(rendered(cx, summary(0, 1, "Blue")));
+            assert!(rendered(cx, summary(0, 2, "Apple")));
+            assert!(rendered(cx, summary(0, 3, "S, L — mine")));
+            assert!(rendered(cx, finish(0, true)));
+            // Esc は中断で、記録は残る
+            type_text(cx, "escape");
+            assert_eq!(*events.borrow(), [ChatEvent::Interrupt]);
+            assert!(rendered(cx, finish(0, true)));
+            type_text(cx, "enter");
+            assert_eq!(
+                events.borrow()[1],
+                answers(
+                    0,
+                    vec![one(2, None), one(1, None), many(&[1, 3], Some("mine"))]
+                )
+            );
+            // 次のリクエストは 1 問目から、未回答・チェック無しで始まる
+            assert!(!rendered(cx, "chat-ask-0".into()));
+            assert_eq!(
+                tab_states(cx, 1, 3),
+                ["current", "unanswered", "unanswered"]
+            );
+            type_text(cx, "right right");
+            assert!(rendered(cx, "chat-ask-1-option-1:unchecked".into()));
+            assert_composer_matches(&view, cx);
+            // ボタンでも送れる
+            apply(&view, cx, ChatChange::CancelAsk(1));
+            apply(&view, cx, questions_change(2, plain(1)));
+            type_text(cx, "1");
+            click(cx, finish(2, true));
+            assert_eq!(events.borrow()[2], answers(2, vec![one(1, None)]));
+            assert_eq!(events.borrow().len(), 3);
+            assert!(rendered(cx, "chat-composer-enabled".into()));
+            assert_composer_matches(&view, cx);
+        }
+
+        /// 同じ位置での 2 回目のクリック（ダブルクリック）。
+        fn second_click(cx: &mut VisualTestContext, text: String) {
+            let position = bounds(cx, text).center();
+            cx.simulate_event(gpui::MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count: 2,
+                first_mouse: false,
+            });
+            cx.simulate_event(gpui::MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count: 2,
+            });
+            cx.run_until_parked();
+        }
+
+        #[gpui::test]
+        fn held_keys_and_double_clicks_do_not_record_or_submit(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            // 押し続けた数字は記録しない（次の question の同じ番号まで答えない）
+            apply(&view, cx, questions_change(0, plain(3)));
+            held(cx, "1");
+            assert_eq!(
+                tab_states(cx, 0, 3),
+                ["current", "unanswered", "unanswered"]
+            );
+            type_text(cx, "1");
+            held(cx, "1");
+            held(cx, "1");
+            assert_eq!(tab_states(cx, 0, 3), ["answered", "current", "unanswered"]);
+            // 最後のチェックリストを Enter で記録した後、押し続けた Enter では送らない
+            apply(&view, cx, ChatChange::CancelAsk(0));
+            apply(
+                &view,
+                cx,
+                questions_change(1, vec![checklist(None, &[("A", false), ("B", false)])]),
+            );
+            type_text(cx, "1");
+            held(cx, "enter");
+            assert_eq!(tab_states(cx, 1, 1), ["current"]);
+            type_text(cx, "enter");
+            assert!(on_submit_tab(cx, 1));
+            held(cx, "enter");
+            held(cx, "enter");
+            assert!(events.borrow().is_empty());
+            type_text(cx, "enter");
+            assert_eq!(*events.borrow(), [answers(1, vec![many(&[1], None)])]);
+            // ダブルクリックの 2 回目では、次の question を記録せず、送らない
+            apply(&view, cx, questions_change(2, plain(2)));
+            click(cx, "chat-ask-2-option-1".into());
+            second_click(cx, "chat-ask-2-option-1".into());
+            assert_eq!(tab_states(cx, 2, 2), ["answered", "current"]);
+            type_text(cx, "1");
+            assert!(on_submit_tab(cx, 2));
+            second_click(cx, finish(2, true));
+            assert_eq!(events.borrow().len(), 1);
+            click(cx, finish(2, true));
+            assert_eq!(events.borrow().len(), 2);
+        }
+
+        #[gpui::test]
+        fn answers_can_be_changed_by_going_back(cx: &mut TestAppContext) {
+            let (view, events, cx) = open_chat(cx);
+            apply(&view, cx, questions_change(0, plain(2)));
+            type_text(cx, "2 2");
+            assert!(rendered(cx, summary(0, 1, "B")));
+            click(cx, tab(0, 1, "answered"));
+            assert!(rendered(cx, "chat-ask-0-option-2:recorded".into()));
+            type_text(cx, "1");
+            // 全部答えてあるので Submit タブに戻る
+            assert!(on_submit_tab(cx, 0));
+            assert!(rendered(cx, summary(0, 1, "A")));
+            type_text(cx, "enter");
+            assert_eq!(
+                *events.borrow(),
+                [answers(0, vec![one(1, None), one(2, None)])]
+            );
+        }
+
+        #[gpui::test]
+        fn question_state_belongs_to_the_shown_request(cx: &mut TestAppContext) {
+            let (view, _events, cx) = open_chat(cx);
+            apply(&view, cx, questions_change(0, three()));
+            apply(&view, cx, questions_change(1, three()));
+            apply(&view, cx, ask_change(2, &[("Allow", false)]));
+            type_text(cx, "2");
+            // 表示中でないリクエストや transcript の変更では、状態はそのまま
+            apply(&view, cx, ask_change(3, &[("Allow", false)]));
+            apply(&view, cx, ChatChange::CancelAsk(2));
+            append(&view, cx, 0, assistant("hi"));
+            apply(&view, cx, working("Bash", None));
+            apply(&view, cx, ChatChange::Clear);
+            assert_eq!(tab_states(cx, 0, 3), ["answered", "current", "unanswered"]);
+            // 表示中のリクエストを取り消すと、次のリクエストは 1 問目・未回答から
+            apply(&view, cx, ChatChange::CancelAsk(0));
+            assert_eq!(
+                tab_states(cx, 1, 3),
+                ["current", "unanswered", "unanswered"]
+            );
+            // メッセージを書いている間に取り消されても、書きかけを捨てて次へ
+            type_text(cx, "right 2 h i");
+            assert!(rendered(cx, "chat-composer-message".into()));
+            apply(&view, cx, ChatChange::CancelAsk(1));
+            assert!(rendered(cx, "chat-ask-3".into()));
+            assert!(rendered(cx, "chat-composer-disabled".into()));
+            view.read_with(cx, |view, cx| assert_eq!(view.composer(cx), ""));
+            assert_composer_matches(&view, cx);
         }
     }
 }
