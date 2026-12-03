@@ -30,6 +30,17 @@ gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 # gpui のビューを TestAppContext / VisualTestContext でテストするため
 gpui = { version = "0.2.2", features = ["test-support"] }
 
+# ビルドを速くし target/ を小さくするため、デバッグ情報を減らす（Cargo の "Optimizing Build Performance" の推奨）。
+# kugutsu 自身は行情報だけ残すので、バックトレースにファイルと行が出て、デバッガで行ごとのブレークポイントとステップ実行ができる。
+# 依存（"*"）はデバッグ情報なし。デバッガでローカル変数を見たいときは、一時的に元の debug = true に戻す:
+#   kugutsu だけ:  CARGO_PROFILE_DEV_DEBUG=true nix develop --command cargo build
+#   依存も含めて:  nix develop --command cargo build --config 'profile.dev.debug=true' --config 'profile.dev.package."*".debug=true'
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # xattr 0.2.3 (gpui -> gpui_http_client -> zed-async-tar) は libc >= 0.2.190 で
 # Linux の ENOATTR が削除されたためビルドできない。ENODATA を使うローカルパッチを当てる。
 [patch.crates-io]

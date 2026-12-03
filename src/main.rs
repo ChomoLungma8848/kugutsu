@@ -140,4 +140,18 @@ mod tests {
         assert_eq!(desktop_entry_value("StartupWMClass"), Some(APP_ID));
         assert_eq!(desktop_entry_value("Icon"), Some(APP_ID));
     }
+
+    // Cargo.toml の dev プロファイルで、kugutsu 自身に行情報（line-tables-only 以上）を残していることを確かめる。
+    // release（nix build の checkPhase）はデバッグ情報を持たないので対象外にする
+    #[cfg(debug_assertions)]
+    #[test]
+    fn backtraces_show_file_and_line_for_kugutsu_frames() {
+        let (backtrace, line) = (std::backtrace::Backtrace::force_capture(), line!());
+        let backtrace = backtrace.to_string();
+        let location = format!("{}:{line}:", file!());
+        assert!(
+            backtrace.contains(&location),
+            "backtrace has no `{location}`:\n{backtrace}"
+        );
+    }
 }
