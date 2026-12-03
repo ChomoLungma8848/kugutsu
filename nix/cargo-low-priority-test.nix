@@ -1,12 +1,46 @@
 # nix/cargo-low-priority.nix（cargo を低い CPU 重みの一時 cgroup で動かすラッパー）のテスト。
 # 本物の cargo と systemd-run の代わりにスタブを使い、ラッパーが渡す引数・入出力・終了コード・経路を検査する。
 {
+  lib,
+  stdenv,
   runCommand,
   writeShellScriptBin,
   coreutils,
   cargoLowPriorityFor,
+  toolchain,
+  devShell,
 }:
 let
+  # 本物の toolchain の cargo を差し替えたもの（Linux の devShell に入るもの）
+  realWrapped = cargoLowPriorityFor toolchain;
+
+  # devShell の derivation を check に埋め込まないよう、評価時に outPath だけを比べる
+  inShell = pkg: lib.elem pkg.outPath (map (p: p.outPath) devShell.nativeBuildInputs);
+  evalChecks =
+    if stdenv.hostPlatform.isLinux then
+      [
+        {
+          name = "the Linux devShell has the toolchain with the wrapped cargo";
+          ok = inShell realWrapped;
+        }
+        {
+          name = "the Linux devShell does not have the unwrapped toolchain";
+          ok = !inShell toolchain;
+        }
+      ]
+    else
+      [
+        {
+          name = "the devShell outside Linux has the unwrapped toolchain";
+          ok = inShell toolchain;
+        }
+        {
+          name = "the devShell outside Linux does not have the wrapped cargo";
+          ok = !inShell realWrapped;
+        }
+      ];
+  failedEvalChecks = map (c: c.name) (lib.filter (c: !c.ok) evalChecks);
+
   # 受け取った引数・stdin・PID を $T に書き、決まった出力を出して $STUB_EXIT（既定 7）で終わる
   stubCargo = writeShellScriptBin "cargo" ''
     { echo "$#"; printf '<%s>\n' "$@"; } > "$T/args"
@@ -40,6 +74,9 @@ let
     exec "$last"
   '';
 in
+assert lib.assertMsg (failedEvalChecks == [ ]) (
+  "cargo-low-priority checks failed: " + lib.concatStringsSep ", " failedEvalChecks
+);
 runCommand "kugutsu-cargo-low-priority-test" { } ''
   set -euo pipefail
   fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -137,6 +174,16 @@ runCommand "kugutsu-cargo-low-priority-test" { } ''
   done
   run "$withSystemd" test run
   [ -n "$(log)" ] || fail "'test run' did not use systemd-run"
+
+  # 7. 本物の toolchain: bin/cargo だけがラッパーで、ほかは元の toolchain のまま。
+  #    サンドボックスに systemd-run は無いので直接動き、サブコマンドと rustc も見つかる
+  [ "$(readlink -f ${realWrapped}/bin/cargo)" != "$(readlink -f ${toolchain}/bin/cargo)" ] \
+    || fail "the wrapped toolchain still has the original cargo"
+  [ "$(readlink -f ${realWrapped}/bin/rustc)" = "$(readlink -f ${toolchain}/bin/rustc)" ] \
+    || fail "the wrapped toolchain has a different rustc"
+  export HOME=$(mktemp -d)
+  PATH=${realWrapped}/bin:${coreutils}/bin cargo --version > /dev/null || fail "cargo --version failed"
+  PATH=${realWrapped}/bin:${coreutils}/bin cargo clippy --version > /dev/null || fail "cargo clippy --version failed"
 
   touch $out
 ''

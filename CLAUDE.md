@@ -15,6 +15,12 @@
 - 普段は direnv（`.envrc`）が devShell を読み込むが、Claude Code の Bash ツールは direnv を通らない。そのため `cargo` などのビルド・テスト・lint は必ず `nix develop --command` を付けて実行する
   - 例: `nix develop --command cargo test --all-targets`
   - 付けずに実行するとリンクエラーになる
+- Linux の devShell の `cargo` は、本物の cargo を `systemd-run --user --scope -p CPUWeight=20` の一時スコープで動かすラッパー（`nix/cargo-low-priority.nix`）。並列のビルド・テストでデスクトップがカクつかないようにするため。CPU が空いていれば全コアを使い、混んでいるときはデスクトップが優先される。macOS では素の cargo
+  - cargo が起動する rustc・リンカ・テストバイナリも同じスコープに入る。終了コード・シグナル・入出力は素の cargo と同じ
+  - 第 1 引数が `run` / `r` のときは対象外（開発版 kugutsu とその中のシェルを低い重みにしないため）。`cargo -q run` のように前にオプションがあると対象になる
+  - user の systemd が使えない環境（CI、コンテナ、lingering の無い SSH など）ではそのまま動き、cpu コントローラが委譲されていない環境では重みが効かないだけで、ビルドは壊れない
+  - 外すには `KUGUTSU_CARGO_LOW_PRIORITY=0` を付ける（例: `KUGUTSU_CARGO_LOW_PRIORITY=0 nix develop --command cargo build`）。`0` 以外の値では有効。cargo の起動が遅いとき（user の systemd が応答しないなど）も、これで外せる
+  - 呼ぶたびに、スコープを作れるかの確認と本番の 2 つの一時ユニットが user の journal に記録される
 - CI と同じチェック
   - `nix develop --command cargo fmt --all --check`
   - `nix develop --command cargo clippy --all-targets --locked -- -D warnings`

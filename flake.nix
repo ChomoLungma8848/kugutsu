@@ -56,17 +56,26 @@
           cargo-low-priority = pkgs.callPackage ./nix/cargo-low-priority-test.nix {
             cargoLowPriorityFor =
               toolchain: pkgs.callPackage ./nix/cargo-low-priority.nix { inherit toolchain; };
+            toolchain = pkgs.rust-bin.stable.latest.default;
+            devShell = self.devShells.${system}.default;
           };
         };
         devShells = {
           default =
             let
               gpuiDeps = pkgs.callPackage ./nix/gpui-deps.nix { };
+              toolchain = pkgs.rust-bin.stable.latest.default;
             in
             pkgs.mkShell (
               {
                 packages = [
-                  pkgs.rust-bin.stable.latest.default
+                  # Linux では cargo を低い CPU 重みの一時 cgroup で動かし、ビルド中もデスクトップがカクつかないようにする
+                  (
+                    if pkgs.stdenv.hostPlatform.isLinux then
+                      pkgs.callPackage ./nix/cargo-low-priority.nix { inherit toolchain; }
+                    else
+                      toolchain
+                  )
                   pkgs.git
                 ]
                 ++ gpuiDeps.nativeBuildInputs;
