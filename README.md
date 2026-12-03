@@ -47,6 +47,21 @@ If you use [direnv](https://direnv.net/), run `direnv allow` once and you can dr
 
 Inside the devShell, `KUGUTSU_CONFIG` points to `examples/config/kugutsu/init.lua`, so `cargo run` reads that file instead of your own `init.lua`. The `examples` directory is ignored by Git: create the file there to try out settings locally. Without it, every option keeps its default.
 
+#### Compiler cache (optional)
+
+The devShell also contains [kache](https://github.com/kunobi-ninja/kache), a Rust compiler cache shared between checkouts. It is off by default. With it on, crates compiled once in one checkout or git worktree are restored in another, so the first build in a new worktree takes about half a minute instead of about two.
+
+Turn it on by setting `RUSTC_WRAPPER=kache` for the cargo command; `nix develop` passes your environment through:
+
+```sh
+RUSTC_WRAPPER=kache nix develop --command cargo build
+```
+
+- Set it per command, or `export` it only in a terminal you use for Kugutsu. Do not export it from your shell's rc file and do not run `kache init`: kache is only on `PATH` inside the devShell, so Rust builds elsewhere would fail.
+- Inside the devShell, `kache stats --last-build` shows the cache hits, and `kache explain` shows why crates missed.
+- The first cached compile starts a background daemon that keeps running until `kache daemon stop`. Besides keeping the cache under its size limit, it cleans up and shares files in the `target/` directories it tracks.
+- The cache lives in `~/.cache/kache` (`~/Library/Caches/kache` on macOS). Set its size limit with `KACHE_MAX_SIZE`, and empty it with `kache clean --cache`. See the [kache documentation](https://ninja.kunobi.com/docs/kache/getting-started/configuration) for other settings.
+
 ## Default Keybind
 
 Kugutsu uses a tmux-style prefix key. Press the prefix `Ctrl-b`, then press one of the keys below. While the prefix is pressed, the keys that can follow it are listed above the status line. The keys are the same on macOS: the prefix is `Ctrl-b`, not `Cmd-b`.
