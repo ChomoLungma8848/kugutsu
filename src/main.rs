@@ -142,10 +142,12 @@ mod tests {
     }
 
     // Cargo.toml の dev プロファイルで、kugutsu 自身に行情報（line-tables-only 以上）を残していることを確かめる。
-    // release（nix build の checkPhase）はデバッグ情報を持たないので対象外にする
+    // パニック時のバックトレース（RUST_BACKTRACE=1）も同じ行情報から作られる。
+    // release（nix build の checkPhase）は行情報を持たない。release では debug_assertions も無効なので、それで外す
     #[cfg(debug_assertions)]
     #[test]
     fn backtraces_show_file_and_line_for_kugutsu_frames() {
+        // 行番号を突き合わせるため、line!() はキャプチャと同じ行に置く（rustfmt が折り返さない長さに保つ）
         let (backtrace, line) = (std::backtrace::Backtrace::force_capture(), line!());
         let backtrace = backtrace.to_string();
         let location = format!("{}:{line}:", file!());
