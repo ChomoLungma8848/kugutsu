@@ -45,7 +45,7 @@ nix develop --command cargo run --release
 
 If you use [direnv](https://direnv.net/), run `direnv allow` once and you can drop the `nix develop --command` prefix.
 
-On Linux, `cargo` in the devShell runs in a transient systemd scope with a low CPU weight (`CPUWeight=20`), so builds and tests use idle cores but leave CPU time to the desktop when it needs it. `cargo run` / `cargo r` is not affected. Without a user systemd instance, cargo runs as usual. Set `KUGUTSU_CARGO_LOW_PRIORITY=0` to turn this off.
+On Linux, `cargo` in the devShell runs in a transient systemd scope with a low CPU weight (`CPUWeight=20`), so builds and tests use idle cores but leave CPU time to the desktop when it needs it. `cargo run` / `cargo r` is not affected when `run` / `r` is the first argument. Without a user systemd instance, cargo runs as usual. Set `KUGUTSU_CARGO_LOW_PRIORITY=0` to turn this off.
 
 Inside the devShell, `KUGUTSU_CONFIG` points to `examples/config/kugutsu/init.lua`, so `cargo run` reads that file instead of your own `init.lua`. The `examples` directory is ignored by Git: create the file there to try out settings locally. Without it, every option keeps its default.
 

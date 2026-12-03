@@ -54,9 +54,6 @@
             module = self.homeManagerModules.default;
           };
           cargo-low-priority = pkgs.callPackage ./nix/cargo-low-priority-test.nix {
-            cargoLowPriorityFor =
-              toolchain: pkgs.callPackage ./nix/cargo-low-priority.nix { inherit toolchain; };
-            toolchain = pkgs.rust-bin.stable.latest.default;
             devShell = self.devShells.${system}.default;
           };
         };
