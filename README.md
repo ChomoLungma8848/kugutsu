@@ -49,26 +49,7 @@ Inside the devShell, `KUGUTSU_CONFIG` points to `examples/config/kugutsu/init.lu
 
 #### Compiler cache (optional)
 
-The devShell also contains [kache](https://github.com/kunobi-ninja/kache), a Rust compiler cache shared between checkouts. It is off by default. With it on, crates compiled once in one checkout or git worktree are restored in another, so the first build in a new worktree is much faster (about 30 s instead of 2 min on a 12-core Linux machine).
-
-Turn it on by setting `RUSTC_WRAPPER=kache` for the cargo command (`nix develop` passes your environment through):
-
-```sh
-RUSTC_WRAPPER=kache nix develop --command cargo build
-```
-
-Unset it to turn kache off.
-
-- Set it per command, or `export` it only in a terminal you use for Kugutsu. Do not export it from your shell's rc file: kache is only on `PATH` inside the devShell, so Rust builds elsewhere would fail. If you use direnv, do not add it to `.envrc`, which is tracked by Git.
-- Do not run `kache init`: it writes `build.rustc-wrapper` to your global Cargo config and installs a login service, which affects every Rust project.
-
-Run the `kache` commands below inside the devShell (or with `nix develop --command`):
-
-- `kache stats --last-build` shows the cache hits, and `kache explain` shows why crates missed.
-- The first cached compile (or `kache stats`) starts a background daemon (`kache-engine daemon run`) that keeps running until `kache daemon stop`. Besides keeping the cache under its size limit, it cleans up and shares files in the `target/` directories it tracks.
-- The cache lives in `~/.cache/kache` (under `XDG_CACHE_HOME` if set; `~/Library/Caches/kache` on macOS). Its size limit defaults to 5% of the disk (at least 5 GiB, at most 100 GiB); change it with `KACHE_MAX_SIZE`. Empty the cache with `kache clean --cache`.
-- If you move the cache with `KACHE_CACHE_DIR`, pass the same value to every `kache` command, and keep the path short: with a long path the daemon cannot create its Unix socket and kache falls back to a slower mode.
-- See the [kache documentation](https://ninja.kunobi.com/docs/kache/getting-started/configuration) for other settings.
+The devShell also contains [kache](https://github.com/kunobi-ninja/kache), an optional compiler cache that makes the first build in a new git worktree much faster. It is off by default; see [CONTRIBUTING.md](CONTRIBUTING.md#compiler-cache-kache-optional) for how to turn it on.
 
 ## Default Keybind
 

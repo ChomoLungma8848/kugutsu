@@ -20,21 +20,8 @@
   - `nix develop --command cargo clippy --all-targets --locked -- -D warnings`
   - `nix develop --command cargo test --all-targets --locked`
   - `nix flake check`（treefmt を含む）と `nix build`（サンドボックス内でテストも実行する）
-- devShell にはコンパイラキャッシュ kache が入っているが、既定では使わない（opt-in）。使うと、別の worktree で一度ビルドした crate がキャッシュから取り出され、新しい worktree の初回ビルドが速くなる
-  - 有効にするには、cargo を動かす環境に `RUSTC_WRAPPER=kache` を設定する。`nix develop` は呼び出し元の環境変数を引き継ぐ
-    - コマンドごと: `RUSTC_WRAPPER=kache nix develop --command cargo build`
-    - Claude Code の Bash ツールと hooks のすべてのコマンドで: セッションを起動したチェックアウトの `.claude/settings.local.json` の `env` に `"RUSTC_WRAPPER": "kache"` を書く
-      - `.claude/settings.local.json` は git の管理外で、worktree にはコピーされない。worktree で起動したセッションで使うなら、その worktree の `.claude/settings.local.json` にも書くか、コマンドごとに設定する
-      - cargo は必ず `nix develop --command` 経由で動かすので、kache は PATH にある。ただし kache を devShell に入れる前のコミット（古いブランチ、`git bisect` など）では kache が無く、cargo が kache を実行できずに失敗する。その場合は `RUSTC_WRAPPER= nix develop --command cargo ...` で外す
-  - 無効にするには `RUSTC_WRAPPER` を外す（`.claude/settings.local.json` に書いたなら、そのエントリを消してセッションを起動し直す）
-  - 次はしない
-    - シェルの設定ファイルなどで `RUSTC_WRAPPER=kache` を全体に設定する: kache は devShell の中でしか PATH に無いので、devShell の外のビルドが失敗する
-    - `.envrc` に書く: git で管理しているファイルなので、全員の環境が変わる
-    - `kache init`: グローバルの Cargo 設定に `build.rustc-wrapper` を書き込み、ログインサービスを入れるので、ほかのプロジェクトにも効く
-  - ヒットの確認は `nix develop --command kache stats --last-build`、ミスの理由は `nix develop --command kache explain`
-  - 常駐の daemon（`kache-engine daemon run`）が、最初にキャッシュを使うコンパイルや `kache stats` で起動し、動き続ける。止めるのは `nix develop --command kache daemon stop`。daemon はキャッシュの上限の管理に加え、追跡している `target/` の掃除と共有もする（詳細は https://ninja.kunobi.com/docs/kache/getting-started/configuration ）
-  - キャッシュは `~/.cache/kache`（`XDG_CACHE_HOME` があればその下。macOS は `~/Library/Caches/kache`）。上限の既定はディスクの 5%（最小 5 GiB、最大 100 GiB）で、`KACHE_MAX_SIZE` で変えられる。空にするのは `nix develop --command kache clean --cache --yes`（`--yes` が無いと確認を求めて止まる）
-  - `KACHE_CACHE_DIR` で場所を変えるときは、kache のどのコマンド（ビルド、`stats`、`daemon stop`、`clean`）にも同じ値を渡す（違うと別のキャッシュと daemon を見る）。パスは短くする（長いと daemon の Unix ソケットを作れず、遅い動作に落ちる）
+- devShell のコンパイラキャッシュ kache は opt-in で、使うかは開発者が決める（使い方は CONTRIBUTING.md）。Claude は `RUSTC_WRAPPER` を設定しない、`kache init` を実行しない、`.envrc` に書かない
+  - 古いコミットのビルドが ``could not execute process `kache rustc -vV` `` で失敗したら（kache を devShell に入れる前のコミット）、`RUSTC_WRAPPER= nix develop --command cargo ...` で実行する
 - Claude Code の hooks（`.claude/settings.json`）で次のチェックが自動で走る
   - ファイルを編集すると、`.rs` は rustfmt、`.nix` は `nix fmt` で整形される
   - 作業を終えるとき、Rust 関係の変更があれば clippy と test が走る。失敗したら直してから終える
